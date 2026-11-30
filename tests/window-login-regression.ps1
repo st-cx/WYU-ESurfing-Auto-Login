@@ -14,7 +14,7 @@ if($PSVersionTable.PSEdition -eq 'Core'){
 }
 Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/TianyiLoginWindow.cs') -ReferencedAssemblies $refs
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'watchdog.ps1'),[ref]$null,[ref]$null)
-foreach($name in 'Get-LoginSample','Test-SameLoginSample','Update-LoginGuard','Invoke-LoginClick','Send-RecognizedLogin','Wait-AuthSettle','Invoke-CampusRecovery') {
+foreach($name in 'Get-LoginSample','Test-SameLoginSample','Update-LoginGuard','Invoke-LoginClick','Send-RecognizedLogin','Wait-AuthSettle','Invoke-CampusRecovery','Update-CampusErrorPage','Invoke-CampusAdapterReset','Set-AdapterResetStamp') {
     $def=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
     . ([scriptblock]::Create($def.Extent.Text))
 }

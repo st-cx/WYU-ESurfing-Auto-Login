@@ -1,24 +1,4 @@
 ﻿# Functions run inside the watchdog process, or inside the existing logon task for a single connection.
-function Get-PhysicalLink([object[]]$Interfaces = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
-    $nic = $Interfaces |
-        Where-Object Name -eq $AdapterName | Select-Object -First 1
-    if (-not $nic -or $nic.OperationalStatus -ne 'Up') { return 'Waiting' }
-    $props = $nic.GetIPProperties()
-    $addresses = @($props.UnicastAddresses | Where-Object {
-        $_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address -notmatch '^(0\.|127\.|169\.254\.)' -and
-        $_.DuplicateAddressDetectionState -notin @('Tentative','Duplicate','Invalid')
-    } | ForEach-Object {$_.Address.ToString()})
-    if ($addresses.Count -eq 0) { return 'Waiting' }
-    if (-not $CampusGuard) { return 'Campus' }
-    foreach ($address in $addresses) {
-        foreach ($prefix in $CampusIpPrefixes) { if ($address.StartsWith($prefix)) { return 'Campus' } }
-    }
-    $gws = @($props.GatewayAddresses | ForEach-Object {$_.Address.ToString()})
-    foreach ($gw in $CampusGateways) { if ($gws -contains $gw) { return 'Campus' } }
-    if (-not $gws.Count) { return 'Waiting' }
-    return 'Away'
-}
-
 function Wait-MonitorDelay([int]$Seconds) {
     $end = [datetime]::UtcNow.AddSeconds($Seconds)
     do {
@@ -31,11 +11,23 @@ function Wait-MonitorDelay([int]$Seconds) {
 }
 
 function Test-CompleteConnection {
-    if (-not (Wait-InternetHttp -Targets $HttpProbeTargets -TimeoutMs $ProbeTimeoutMs)) { return $false }
+    if (-not (Wait-InternetHttp -Targets $HttpProbeTargets -TimeoutMs $ProbeTimeoutMs -AdapterName $AdapterName)) { return $false }
     if ($script:CampusPreferences.ProxyEnabled) { return (Test-VergeHealth $HttpProbeTargets $ProbeTimeoutMs $Config.clash_config_path) }
     return $true
 }
 
+function Get-PendingCampusProxyPaths {
+    foreach ($path in $NetworkStatePath,$AutoNetworkStatePath) {
+        if ($path -and [IO.File]::Exists($path)) { $path }
+    }
+}
+
+function Restore-PendingCampusProxy {
+    foreach ($path in Get-PendingCampusProxyPaths) {
+        if (-not (Restore-AuthNetworkContext $path)) { return $false }
+    }
+    return $true
+}
 
 function Update-CampusPreferences([switch]$Quiet) {
     try {
@@ -48,7 +40,7 @@ function Update-CampusPreferences([switch]$Quiet) {
             $script:verifyAfterWake = $true; $script:nextProxyRepair = [datetime]::MinValue
         }
         if ($script:CampusPreferences -and $script:CampusPreferences.DefaultAccount -cne $prefs.DefaultAccount) {
-            $script:readMisses = 0; $script:retryClient = $false; $script:accountPending = $false
+            $script:retryClient = $false; $script:accountPending = $false
         }
         $script:CampusPreferences = $prefs
         return $true
@@ -88,17 +80,18 @@ function Invoke-SingleConnection([scriptblock]$BeforeLogin,[ref]$OffCampus) {
     if (-not $lock) { return $false }
     try {
         if (-not (Restore-OwnedAdapter)) { return $false }
-        if (-not (Restore-AuthNetworkContext $NetworkStatePath) -or -not (Restore-AuthNetworkContext $AutoNetworkStatePath)) { return $false }
-        if ($null -ne $OffCampus) {
-            $OffCampus.Value = (Get-PhysicalLink) -ne 'Campus'
-            if ($OffCampus.Value) { return $false }
-        }
+        $onCampus = (Get-PhysicalLink) -eq 'Campus'
+        if ($null -ne $OffCampus) { $OffCampus.Value = -not $onCampus }
+        if (-not $onCampus) { $script:pageRecovery=$null; return $false }
         if (-not (Update-CampusPreferences)) { return $false }
         $online = Test-Internet
-        if ($online -and (-not $script:CampusPreferences.ProxyEnabled -or (Test-VergeHealth $HttpProbeTargets $ProbeTimeoutMs $Config.clash_config_path))) { return $true }
-        if ((Get-PhysicalLink) -ne 'Campus') { return $false }
+        if ($online -and -not (Restore-PendingCampusProxy)) { return $false }
+        if ($online -and (-not $script:CampusPreferences.ProxyEnabled -or (Test-VergeHealth $HttpProbeTargets $ProbeTimeoutMs $Config.clash_config_path))) {
+            $script:pageRecovery=$null; return $true
+        }
+        if ((Get-PhysicalLink) -ne 'Campus') { $script:pageRecovery=$null; return $false }
         if (-not (Invoke-CampusRecovery -RepairProxy:$online)) { return $false }
-        if (Test-Path -LiteralPath $NetworkStatePath) { return $false }
+        if (@(Get-PendingCampusProxyPaths).Count) { return $false }
         $ok = Test-CompleteConnection
         if ($ok) { Set-CampusStatus 'online' '校园网已联网，外网验证通过' }
         return $ok
@@ -110,21 +103,21 @@ function Invoke-MonitorPass {
     if (-not $lock) { return 3 }
     try {
         if (-not (Restore-OwnedAdapter)) { return 3 }
-        if (-not (Restore-AuthNetworkContext $NetworkStatePath) -or -not (Restore-AuthNetworkContext $AutoNetworkStatePath)) { return 10 }
         if (-not (Update-CampusPreferences)) { return 5 }
         Invoke-CommandFile
         $link = Get-PhysicalLink
         if ($link -eq 'Waiting') {
-            $script:fails = 0; $script:readMisses = 0; $script:retryClient = $false
+            $script:fails = 0; $script:retryClient = $false
             Set-CampusStatus 'adapter' ('等待 '+$AdapterName+' 就绪并取得 IPv4 地址')
             return 3
         }
         if ($link -eq 'Away') {
-            $script:fails = 0; $script:readMisses = 0; $script:retryClient = $false; $script:outageAnnounced = $false
+            $script:fails = 0; $script:pageRecovery=$null; $script:retryClient = $false; $script:outageAnnounced = $false
             Set-CampusStatus 'away' '当前处于其他网络，等待接入校园网'
             return $AwayCheckIntervalSec
         }
         $direct = Test-Internet
+        if ($direct -and -not (Restore-PendingCampusProxy)) { return 5 }
         $proxyFault = $false
         if ($direct -and $script:CampusPreferences.ProxyEnabled) {
             $exe = Get-SelectedVergeExecutable $Config.clash_config_path
@@ -134,7 +127,7 @@ function Invoke-MonitorPass {
         }
         if ($direct -and -not $proxyFault) {
             $script:fails = 0; $script:verifyAfterWake = $false
-            $script:readMisses = 0; $script:retryClient = $false
+            $script:pageRecovery=$null; $script:retryClient = $false
             if ($script:outageAnnounced) { Send-Toast '校园网已恢复上网'; $script:outageAnnounced = $false }
             Set-CampusStatus 'online' '校园网已联网，正在监测'
             return $CheckIntervalSec
@@ -153,15 +146,23 @@ function Invoke-MonitorPass {
         }
         $script:verifyAfterWake = $true
         $recovered = Invoke-CampusRecovery -RepairProxy:$proxyFault
-        if ($recovered -and -not (Test-Path -LiteralPath $NetworkStatePath) -and (Test-CompleteConnection)) {
+        if ($recovered -and -not @(Get-PendingCampusProxyPaths).Count -and (Test-CompleteConnection)) {
             $script:fails = 0; $script:verifyAfterWake = $false
-            $script:readMisses = 0; $script:retryClient = $false
+            $script:pageRecovery=$null; $script:retryClient = $false
             if ($script:outageAnnounced) { Send-Toast '校园网已恢复上网'; $script:outageAnnounced = $false }
             Set-CampusStatus 'online' '校园网已恢复，外网验证通过'
             return $CheckIntervalSec
         }
-        if (-not (Test-Path -LiteralPath $NetworkStatePath)) {
+        if (-not $recovered) {
             if ($script:accountPending) { return 5 }
+            if ($script:lastLoginRead -eq 'connected') {
+                Set-CampusStatus 'check' '天翼显示已连接，正在等待外网验证'
+                return $CheckIntervalSec
+            }
+            if ($script:pageRecovery.AdapterReady) {
+                Set-CampusStatus 'loading' '天翼尚未显示可用的登录表单，继续检查刷新按钮'
+                return 3
+            }
             $msg = if ($script:loginTimedOut) { '尚未识别到可点击的登录按钮，稍后重试' }
                    elseif ($proxyFault) { '校园网可用，代理链路待恢复，稍后重试' }
                    else { '校园网认证尚未通过，稍后重试' }

@@ -166,6 +166,68 @@ namespace CampusRecovery {
             }
             return Point.Empty;
         }
+        // Coarse silhouettes of the installed client's CSS image controls. Each row is
+        // a 15-bit green-ink mask, independent of labels, user data and machine paths.
+        // Error page: #NetCheckRefresh, #NetCheckHelp, #NetCheckTool. Online page:
+        // #net_state_icon, #net_time_icon, #net_speed_icon.
+        static readonly int[] RefreshMark={25568,28664,32284,30734,30726,32515,32259,3,3,12291,12294,14350,7196,4088,992};
+        static readonly int[] HelpMark={992,4088,7228,14350,14798,31183,31231,31999,32383,32639,16382,16254,8060,4088,992};
+        static readonly int[] ToolMark={496,2044,3598,3078,6147,6147,6147,6147,6147,3078,7694,16380,32240,30720,28672};
+        static readonly int[] StateMark={128,4088,15934,28679,8642,2032,3128,2056,448,992,0,0,448,448,0};
+        static readonly int[] TimeMark={448,192,448,8184,7180,6150,12290,8195,12419,8195,12290,6150,7180,2040,192};
+        static readonly int[] SpeedMark={992,4088,7196,12742,13878,25619,26763,26763,26763,25619,13334,12294,7196,4088,992};
+        static Rectangle FindSymbol(Bitmap norm,int left,int right,int top,int bottom,int min,int max,int[] mark) {
+            int first=-1,last=0,x0=right,x1=left;
+            Rectangle best=Rectangle.Empty; double bestScore=.75;
+            for(int y=Math.Max(0,top);y<Math.Min(norm.Height,bottom)+4;y++) {
+                bool any=false;
+                if(y<bottom && y<norm.Height) for(int x=left;x<right;x++) if(Green(norm.GetPixel(x,y))) {
+                    any=true; x0=Math.Min(x0,x); x1=Math.Max(x1,x);
+                }
+                if(any) { if(first<0)first=y; last=y; continue; }
+                if(first<0 || y-last<=3) continue;
+                var box=Rectangle.FromLTRB(x0,first,x1+1,last+1);
+                if(box.Width>=min && box.Width<=max && box.Height>=min && box.Height<=max) {
+                    int[] rows=new int[mark.Length];
+                    for(int j=0;j<15;j++)for(int i=0;i<15;i++)
+                        if(Green(norm.GetPixel(box.Left+(2*i+1)*box.Width/30,box.Top+(2*j+1)*box.Height/30)))rows[j]|=1<<i;
+                    double score=Dice(rows,mark); if(score>bestScore){bestScore=score;best=box;}
+                }
+                first=-1;x0=right;x1=left;
+            }
+            return best;
+        }
+        static Point Middle(Rectangle r){return new Point(r.X+r.Width/2,r.Y+r.Height/2);}
+        static string AuxiliaryPage(Bitmap frame,out Point action,out Rectangle evidence) {
+            action=Point.Empty; evidence=Rectangle.Empty;
+            using(var norm=Normalized(frame)) {
+                Rectangle help=FindSymbol(norm,210,322,230,845,30,67,HelpMark);
+                if(!help.IsEmpty) {
+                    Rectangle tool=FindSymbol(norm,367,493,help.Top-12,help.Bottom+13,30,67,ToolMark);
+                    if(!tool.IsEmpty && Math.Abs(Middle(tool).Y-Middle(help).Y)<=7) {
+                        Rectangle refresh=FindSymbol(norm,44,170,help.Top-12,help.Bottom+13,30,67,RefreshMark);
+                        evidence=Rectangle.Union(help,tool);
+                        if(refresh.IsEmpty || Math.Abs(Middle(refresh).Y-Middle(help).Y)>7 ||
+                            Math.Abs((Middle(tool).X-Middle(help).X)-(Middle(help).X-Middle(refresh).X))>17)return "error";
+                        evidence=Rectangle.Union(refresh,evidence);
+                        var p=Middle(refresh);
+                        action=new Point(p.X*frame.Width/533,p.Y*frame.Height/914);
+                        return "refresh";
+                    }
+                }
+                Rectangle signal=FindSymbol(norm,11,64,180,590,16,43,StateMark);
+                if(!signal.IsEmpty) {
+                    Rectangle time=FindSymbol(norm,11,64,signal.Bottom+8,signal.Bottom+101,16,43,TimeMark);
+                    if(!time.IsEmpty) {
+                        Rectangle speed=FindSymbol(norm,11,64,time.Bottom+8,time.Bottom+101,16,43,SpeedMark);
+                        if(!speed.IsEmpty && Math.Abs(Middle(signal).X-Middle(time).X)<9 && Math.Abs(Middle(speed).X-Middle(time).X)<9) {
+                            evidence=Rectangle.Union(signal,speed);return "connected";
+                        }
+                    }
+                }
+            }
+            return null;
+        }
         static bool OwnedPoint(IntPtr h, Point origin,int x,int y) {
             IntPtr at=WindowFromPoint(new Point(origin.X+x,origin.Y+y));
             return at==h || (at!=IntPtr.Zero && IsChild(h,at));
@@ -229,37 +291,79 @@ namespace CampusRecovery {
                 return null;
             }
         }
-        static Bitmap Capture(IntPtr h, Bitmap glyph,double x,double y,out Point p) {
-            p=Point.Empty; LastRead="window";
+        static bool InspectFrame(Bitmap frame,Bitmap glyph,double x,double y,IntPtr h,Point? origin,
+                                 string source,bool inspectPage,out Point p,out Point refresh,ref bool painted,ref bool blank) {
+            refresh=Point.Empty; p=Match(frame,glyph,x,y);
+            if(!p.IsEmpty && (!origin.HasValue || (OwnedPoint(h,origin.Value,p.X,p.Y) && OwnedPoint(h,origin.Value,p.X-10,p.Y)
+                && OwnedPoint(h,origin.Value,p.X+10,p.Y)))) {LastRead=source;return true;}
+            p=Point.Empty;
+            if(!inspectPage)return false;
+            if(!HasPaintedContent(frame)) {
+                if(!origin.HasValue && frame.GetPixel(0,0).GetBrightness()>.75f)blank=true;
+                return false;
+            }
+            if(!origin.HasValue)painted=true;
+            Rectangle evidence;
+            string page=AuxiliaryPage(frame,out refresh,out evidence);
+            if(page==null)return false;
+            if(origin.HasValue) {
+                // Desktop pixels may contain other windows. Require the entire row of controls
+                // to belong to this HWND, otherwise use the client's own rendering below.
+                for(int j=evidence.Top;j<=evidence.Bottom;j+=6)for(int i=evidence.Left;i<=evidence.Right;i+=6)
+                    if(!OwnedPoint(h,origin.Value,i*frame.Width/533,j*frame.Height/914)) {refresh=Point.Empty;return false;}
+            }
+            LastRead=page;return true;
+        }
+        static Bitmap Capture(IntPtr h,Bitmap glyph,double x,double y,out Point p) {
+            Point ignored; return Capture(h,glyph,x,y,false,true,out p,out ignored);
+        }
+        static Bitmap Capture(IntPtr h, Bitmap glyph,double x,double y,bool inspectPage,bool revealHidden,out Point p,out Point refresh) {
+            p=Point.Empty;refresh=Point.Empty; LastRead="window";
             if(!Usable(h))return null;
             IntPtr root=GetAncestor(h,2);
-            if(IsIconic(root) || !IsWindowVisible(root)){ShowWindowAsync(root,IsIconic(root)?9:4);LastRead="hidden";return null;}
+            if(IsIconic(root) || !IsWindowVisible(root)){
+                if(revealHidden)ShowWindowAsync(root,IsIconic(root)?9:4);
+                LastRead="hidden";return null;
+            }
             Rect r; if(!GetClientRect(h,out r) || r.Right<230 || r.Bottom<280 || r.Right>4096 || r.Bottom>4096)return null;
             var size=new Size(r.Right,r.Bottom);
 
-            Point origin=Point.Empty; bool visible=false;
+            Point origin=Point.Empty; bool visible=false,painted=false,blank=false;
             if(ClientToScreen(h,ref origin)) {
                 visible=OwnedPoint(h,origin,r.Right/2,r.Bottom*58/100);
                 if(visible) {
                     var desktop=new Bitmap(r.Right,r.Bottom); bool keep=false;
                     try {
                         using(var g=Graphics.FromImage(desktop)){g.CopyFromScreen(origin,Point.Empty,size);}
-                        p=Match(desktop,glyph,x,y);
-                        if(!p.IsEmpty && OwnedPoint(h,origin,p.X,p.Y) && OwnedPoint(h,origin,p.X-10,p.Y) && OwnedPoint(h,origin,p.X+10,p.Y)){
-                            keep=true;LastRead="screen";return desktop;
-                        }
+                        keep=InspectFrame(desktop,glyph,x,y,h,origin,"screen",inspectPage,out p,out refresh,ref painted,ref blank);
+                        if(keep)return desktop;
                     } catch(System.ComponentModel.Win32Exception){} finally{if(!keep)desktop.Dispose();}
                 }
             }
             Bitmap img=FullPrint(h,size);
-            if(img!=null){p=Match(img,glyph,x,y);if(!p.IsEmpty){LastRead="render";return img;}img.Dispose();}
+            if(img!=null){
+                if(InspectFrame(img,glyph,x,y,h,null,"render",inspectPage,out p,out refresh,ref painted,ref blank))return img;
+                img.Dispose();
+            }
             img=PrintClient(h,size);
-            p=Match(img,glyph,x,y);if(!p.IsEmpty){LastRead="client";return img;}
-            LastRead=visible?"no-glyph":"covered";
+            if(InspectFrame(img,glyph,x,y,h,null,"client",inspectPage,out p,out refresh,ref painted,ref blank))return img;
+            LastRead=painted ? "no-glyph" : blank ? "loading" : visible ? "no-glyph" : "covered";
             img.Dispose();p=Point.Empty;return null;
         }
         public static Point Read(IntPtr h, Bitmap glyph,double x,double y) {
-            using(var dpi=new DpiScope()) {Point p;using(var frame=Capture(h,glyph,x,y,out p)){return p;}}
+            using(var dpi=new DpiScope()) {Point p,refresh;using(var frame=Capture(h,glyph,x,y,true,true,out p,out refresh)){return p;}}
+        }
+        public static bool RefreshVerified(IntPtr h, Bitmap glyph,double x,double y) {
+            using(var dpi=new DpiScope()) {
+                Point login,action; int owner,current;
+                uint thread=GetWindowThreadProcessId(h,out owner);
+                if(thread==0 || owner==0)return false;
+                using(var frame=Capture(h,glyph,x,y,true,false,out login,out action)) {
+                    if(frame==null || !login.IsEmpty || action.IsEmpty || LastRead!="refresh" || !Usable(h)
+                        || GetWindowThreadProcessId(h,out current)!=thread || current!=owner)return false;
+                    return BackgroundClick(h,action,frame.Size);
+                }
+            }
         }
 
         static readonly Dictionary<char,List<int[]>> Patterns=new Dictionary<char,List<int[]>>();
@@ -425,12 +529,16 @@ namespace CampusRecovery {
                     mouse_event(2,0,0,0,UIntPtr.Zero); mouse_event(4,0,0,0,UIntPtr.Zero); return true;
                 } finally { Point now; if(GetCursorPos(out now) && now==target) SetCursorPos(old.X,old.Y); }
             }
-            Rect physicalRect,logical;
+            Rect physicalRect;
             if(!GetClientRect(h,out physicalRect) || physicalRect.Right<=0 || physicalRect.Bottom<=0) return false;
+            return BackgroundClick(h,p,new Size(physicalRect.Right,physicalRect.Bottom));
+        }
+        static bool BackgroundClick(IntPtr h,Point p,Size physical) {
+            Rect logical;
             IntPtr oldCtx=SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(h));
             try { if(!GetClientRect(h,out logical)) return false; }
             finally { if(oldCtx!=IntPtr.Zero) SetThreadDpiAwarenessContext(oldCtx); }
-            int lx=p.X*logical.Right/physicalRect.Right, ly=p.Y*logical.Bottom/physicalRect.Bottom;
+            int lx=p.X*logical.Right/physical.Width, ly=p.Y*logical.Bottom/physical.Height;
             IntPtr packed=(IntPtr)((ly<<16)|(lx&65535));
             if(!PostMessage(h,0x200,IntPtr.Zero,packed) || !PostMessage(h,0x201,(IntPtr)1,packed)) return false;
             Thread.Sleep(70);

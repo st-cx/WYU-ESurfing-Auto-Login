@@ -201,7 +201,7 @@ function New-CampusSettingsWindow([string]$DataRoot,[switch]$OpenAdd) {
      <CheckBox x:Name="Proxy" AutomationProperties.Name="启用代理联动（Clash / Verge）" Margin="0,4,0,8">
       <TextBlock Text="启用代理联动（Clash / Verge）" TextWrapping="Wrap"/>
      </CheckBox>
-     <TextBlock Text="开启后，校园网认证时会暂时关闭代理，认证结束后恢复。平时直接使用校园网可保持关闭。"/>
+     <TextBlock Text="开启后，先登录校园网并通过校园网网卡验证外网可用，再启动或恢复 Verge。若 Verge 已开启自己的开机自启，请在 Verge 中关闭该项。"/>
      <TextBlock Text="保存后从下轮网络检查生效。" Margin="0,8,0,8"/>
      <WrapPanel><Button x:Name="SaveProxy" Style="{StaticResource ActionButton}" Content="保存代理设置"/></WrapPanel>
     </StackPanel>

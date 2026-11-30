@@ -1,6 +1,7 @@
 ﻿param([string]$RepoRoot = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference = 'Stop'
 . (Join-Path $RepoRoot 'network.ps1')
+function Test-CampusProxyRestoreReady { return $true }
 $testDir = Join-Path ([IO.Path]::GetTempPath()) ('campus-proxy-test-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testDir | Out-Null
 $statePath = Join-Path $testDir 'proxy-recovery.json'

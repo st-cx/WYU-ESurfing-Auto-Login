@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 . (Join-Path $RepoRoot 'settings-store.ps1')
 . (Join-Path $RepoRoot 'monitor.ps1')
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'watchdog.ps1'),[ref]$null,[ref]$null)
-foreach($name in 'Invoke-CampusRecovery','Invoke-ReconnectSelfTest','Update-LoginGuard') {
+foreach($name in 'Invoke-CampusRecovery','Invoke-ReconnectSelfTest','Update-LoginGuard','Invoke-CampusAdapterReset','Set-AdapterResetStamp') {
     $def=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
     . ([scriptblock]::Create($def.Extent.Text))
 }
@@ -20,6 +20,7 @@ function Get-PhysicalLink {return 'Campus'}
 function Wait-AdapterUp {return $true}
 function Restart-Client {}
 function Test-Internet {return $script:online}
+function Test-CampusProxyRestoreReady {return $script:online}
 function Wait-InternetHttp {return $script:online}
 function Invoke-LoginClick {$script:submissions++; $script:online=$true; return 'Online'}
 function Find-ClientWebWindow {return [intptr]73}

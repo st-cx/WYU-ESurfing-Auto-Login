@@ -106,15 +106,15 @@ if ($Uninstall) {
     if (-not $lock) { throw '校园网认证正在进行，请稍后重试卸载。' }
     try {
         $task = Get-CampusTask $TaskName $watch
-        Info ('结束并删除计划任务: ' + $TaskName)
-        if ($task) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop }
         $networkState = Join-Path $installDir 'proxy-recovery.json'
         $otherState = Join-Path ([IO.Path]::GetDirectoryName($companion)) 'proxy-recovery.json'
         foreach ($pending in @($networkState,$otherState)) {
             if ([IO.File]::Exists($pending) -and -not (Restore-AuthNetworkContext $pending)) {
-                throw '上次认证留下的代理设置尚未恢复，请检查原代理软件后重试卸载。'
+                throw '上次认证留下的代理设置仍待恢复。请先连通校园网，再重试卸载。'
             }
         }
+        Info ('结束并删除计划任务: ' + $TaskName)
+        if ($task) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop }
         if ([IO.File]::Exists($companion)) {
             $original = $null
             try { $original = Read-CompanionScript $companion }
@@ -247,12 +247,6 @@ try {
     }
     if ($task) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop }
     Start-Sleep -Seconds 2   # 等旧进程释放全局互斥锁, 避免新实例启动后立即退出
-    $networkState = Join-Path $installDir 'proxy-recovery.json'
-    if (Test-Path -LiteralPath $networkState) {
-        if (-not (Restore-AuthNetworkContext -StatePath $networkState)) {
-            throw '代理尚未恢复, 已暂停升级。请启动 Clash 后重试安装。'
-        }
-    }
     Info ('安装到: ' + $installDir)
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 

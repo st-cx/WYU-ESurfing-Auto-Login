@@ -6,6 +6,7 @@
 #    - 每 check_interval_sec 秒验证外网 HTTP 响应 (避免 Clash TUN 的 TCP 假阳性)
 #    - 连续 fail_threshold 次失败判定断网, 自动执行恢复梯子:
 #        第1级: 等待官方客户端就绪，识别登录按钮后后台提交
+#        官方错误页: 确认校园网断线后重连物理网卡，核对并重复点击刷新控件，直至出现登录表单
 #        第2级: 禁用/启用网卡 + 重启客户端 + 再点登录 (带冷却, 防反复断网)
 #    - 恢复成功/断网时弹 Windows 通知
 #
@@ -93,6 +94,7 @@ $ClientProc  = $Config.client_proc_name
 $AdapterName = $Config.adapter_name
 $LogDir      = Join-Path $Root 'logs'
 $LogFile     = Join-Path $LogDir 'watchdog.log'
+$AdapterResetPath = Join-Path $LogDir 'adapter-last-reset.txt'
 
 $CheckIntervalSec   = [int]$Config.check_interval_sec
 $FailThreshold      = [int]$Config.fail_threshold
@@ -105,6 +107,7 @@ $HttpProbeTargets   = $Config.http_probe_targets
 . (Join-Path $Root 'network.ps1')
 . (Join-Path $Root 'settings-store.ps1')
 . (Join-Path $Root 'monitor.ps1')
+$script:CampusRestoreNetworkConfig = $Config
 $NetworkStatePath   = Join-Path $Root 'proxy-recovery.json'
 $AutoNetworkStatePath = Join-Path $env:USERPROFILE 'CampusNetAuto\proxy-recovery.json'
 
@@ -178,7 +181,7 @@ function Log {
 if ($configError) { Log ('config.json 解析失败, 已改用默认配置 (请检查文件格式): ' + $configError) }
 
 function Test-Internet {
-    return (Test-InternetHttp -Targets $HttpProbeTargets -TimeoutMs $ProbeTimeoutMs)
+    return (Test-CampusDirectInternet -AdapterName $AdapterName -Targets $HttpProbeTargets -TimeoutMs $ProbeTimeoutMs)
 }
 
 function Test-OnCampus { return ((Get-PhysicalLink) -eq 'Campus') }
@@ -309,12 +312,25 @@ function Get-LoginSample {
     $windows = @(Get-CampusWindows)
     $script:lastLoginRead = 'no-window'
     $script:loginWindow = [IntPtr]::Zero
+    $login = $null; $rank = 0
     foreach ($h in $windows) {
-        if ($script:loginWindow -eq [IntPtr]::Zero) { $script:loginWindow=$h }
-        $p = [CampusRecovery.LoginScreen]::Read($h,$script:LoginGlyph,$script:LoginX,$script:LoginY)
-        $script:lastLoginRead = [CampusRecovery.LoginScreen]::LastRead
-        if (-not $p.IsEmpty) { return [pscustomobject]@{Window=$h; Point=$p} }
+        try { $p = [CampusRecovery.LoginScreen]::Read($h,$script:LoginGlyph,$script:LoginX,$script:LoginY) }
+        catch { continue } # A child HWND can disappear during navigation.
+        $read = [CampusRecovery.LoginScreen]::LastRead
+        if ($read -eq 'connected') {
+            $script:lastLoginRead = $read; $script:loginWindow = $h
+            return
+        }
+        if (-not $p.IsEmpty) {
+            if (-not $login) { $login = [pscustomobject]@{Window=$h; Point=$p}; $loginRead = $read }
+            continue
+        }
+        $priority = switch ($read) {
+            'refresh' { 6 } 'error' { 5 } 'no-glyph' { 4 } 'loading' { 3 } 'hidden' { 2 } default { 1 }
+        }
+        if ($priority -gt $rank) { $rank=$priority; $script:lastLoginRead=$read; $script:loginWindow=$h }
     }
+    if ($login) { $script:lastLoginRead=$loginRead; $script:loginWindow=$login.Window; return $login }
 }
 
 function Test-SameLoginSample($First,$Second) {
@@ -323,10 +339,9 @@ function Test-SameLoginSample($First,$Second) {
 }
 
 function Update-LoginGuard {
-    if (Test-Path -LiteralPath $NetworkStatePath) {
-        if ($script:CampusPreferences.ProxyEnabled) {
-            Update-AuthNetworkContext -StatePath $NetworkStatePath -ClashConfigPath $Config.clash_config_path
-        } elseif (-not (Restore-AuthNetworkContext $NetworkStatePath)) { throw '上次认证的网络设置仍待恢复。' }
+    if ($script:CampusPreferences.ProxyEnabled) {
+        $pending = Get-PendingCampusProxyPaths | Select-Object -First 1
+        if ($pending) { Update-AuthNetworkContext -StatePath $pending -ClashConfigPath $Config.clash_config_path }
     }
 }
 
@@ -344,28 +359,120 @@ function Send-RecognizedLogin($Sample,[bool]$Physical) {
     return $true
 }
 
+function Set-AdapterResetStamp([datetime]$At,[bool]$Ready) {
+    $script:lastBounce = $At.ToUniversalTime()
+    $script:lastBounceReady = $Ready
+    if ($AdapterResetPath) { Write-CampusFile $AdapterResetPath ([string]$script:lastBounce.Ticks+'|'+[int]$Ready) }
+}
+
+function Invoke-CampusAdapterReset([intptr]$ErrorWindow = [intptr]::Zero) {
+    $now = (Get-Date).ToUniversalTime()
+    if ($script:RecoveryDeadline -and $now -ge $script:RecoveryDeadline.ToUniversalTime()) { return 'Timeout' }
+    if ((Get-PhysicalLink) -ne 'Campus') { return 'LinkChanged' }
+    if (Test-Internet) { return 'Online' }
+    if ($AdapterResetPath -and [IO.File]::Exists($AdapterResetPath)) {
+        # All three recovery entry points hold the same authentication lock while operating the adapter.
+        $saved = [IO.File]::ReadAllText($AdapterResetPath)
+        $ticks = [long]0
+        if ($saved -match '^([0-9]{1,19})\|([01])$' -and [long]::TryParse($Matches[1],[ref]$ticks) -and $ticks -le [datetime]::MaxValue.Ticks) {
+            $stamp = [datetime]::new($ticks,[DateTimeKind]::Utc)
+            $ready = $Matches[2] -eq '1'
+            if ($stamp -gt $now) { Set-AdapterResetStamp $now $ready }
+            elseif ($stamp -ge $script:lastBounce) { $script:lastBounce=$stamp; $script:lastBounceReady=$ready }
+        }
+    }
+    if ($script:lastBounce -and ($now-$script:lastBounce.ToUniversalTime()).TotalSeconds -lt $NicBounceCooldown) {
+        if ($script:lastBounceReady) { return 'Recent' }
+        return 'Cooling'
+    }
+    if ($ErrorWindow -ne [intptr]::Zero) {
+        # HTTP probes take time. Re-evaluate every official window after the probe and before disabling Ethernet.
+        $login = Get-LoginSample
+        if ($login -or $script:loginWindow -ne $ErrorWindow -or $script:lastLoginRead -notin @('refresh','error')) { return 'PageChanged' }
+    }
+    if ((Get-PhysicalLink) -ne 'Campus') { return 'LinkChanged' }
+    Set-AdapterResetStamp $now $false
+    Set-CampusStatus 'adapter' '校园网仍未联网，正在重新连接校园网网卡'
+    if (-not (Repair-NicAdapter)) {
+        Set-CampusStatus 'adapter' '校园网网卡重连尚未完成，稍后重试'
+        return 'RepairFailed'
+    }
+    Set-AdapterResetStamp (Get-Date) $true
+    Send-Toast '已重启校园网网卡'
+    return 'Ready'
+}
+
+function Update-CampusErrorPage([datetime]$Now) {
+    $read=$script:lastLoginRead; $h=$script:loginWindow
+    if ($read -notin @('refresh','error','no-glyph') -or -not $h -or $h -eq [intptr]::Zero) { return 'Waiting' }
+    $page=$script:pageRecovery
+    if (-not $page) {
+        $page=[pscustomobject]@{Window=[intptr]::Zero;First=$Now;Last=$Now;Reads=0;RefreshReads=0;RefreshClicks=0
+            AdapterReady=$false;NextRefresh=[datetime]::MinValue}
+        $script:pageRecovery=$page
+    }
+    if ($page.Window -ne $h -or ($Now-$page.Last).TotalSeconds -gt 30) {
+        $page.Window=$h; $page.First=$Now; $page.Reads=0; $page.RefreshReads=0
+    }
+    $page.Last=$Now; $page.Reads++
+    if ($read -eq 'refresh') { $page.RefreshReads++ }
+    if (-not $page.AdapterReady) {
+        $verified = $read -eq 'refresh' -and $page.RefreshReads -ge 2
+        $persistent = $read -in @('refresh','error') -and $page.Reads -ge 3 -and ($Now-$page.First).TotalSeconds -ge 12
+        if ((-not $verified -and -not $persistent) -or $h -notin @(Get-CampusWindows)) { return 'Waiting' }
+        $result=Invoke-CampusAdapterReset -ErrorWindow $h
+        if ($result -eq 'PageChanged') { return 'Waiting' }
+        if ($result -notin @('Ready','Recent')) { return $result }
+        $page.AdapterReady=$true; $page.NextRefresh=(Get-Date).ToUniversalTime().AddSeconds(3)
+        Set-CampusStatus 'loading' '校园网网卡已就绪，等待天翼显示刷新按钮'
+        return 'Waiting'
+    }
+    if ($read -ne 'refresh' -or $Now -lt $page.NextRefresh) { return 'Waiting' }
+    if ((Get-PhysicalLink) -ne 'Campus') { return 'LinkChanged' }
+    if (Test-Internet) { return 'Online' }
+    if ((Get-PhysicalLink) -ne 'Campus') { return 'LinkChanged' }
+    $page.NextRefresh=(Get-Date).ToUniversalTime().AddSeconds(3)
+    if ($h -in @(Get-CampusWindows) -and [CampusRecovery.LoginScreen]::RefreshVerified($h,$script:LoginGlyph,$script:LoginX,$script:LoginY)) {
+        $page.RefreshClicks++
+        if ($page.RefreshClicks -le 3 -or $page.RefreshClicks % 5 -eq 0) {
+            Set-CampusStatus 'loading' ('已点击“重新探测” '+$page.RefreshClicks+' 次，等待天翼显示登录按钮')
+        }
+    }
+    return 'Waiting'
+}
+
 function Invoke-LoginClick([scriptblock]$BeforeLogin) {
     Set-CampusStatus 'loading' '天翼正在加载，等待识别“登录”按钮'
-    $end = [datetime]::UtcNow.AddSeconds($LoginReadyTimeout)
+    $end = (Get-Date).ToUniversalTime().AddSeconds($LoginReadyTimeout)
     $nextProbe = [datetime]::MinValue
-    $showAfter = [datetime]::UtcNow.AddSeconds(5)
+    $showAfter = (Get-Date).ToUniversalTime().AddSeconds(5)
     $announced = $null; $revealed = $false
     $previous = $null
-    while ([datetime]::UtcNow -lt $end) {
+    while (($now=(Get-Date).ToUniversalTime()) -lt $end) {
         if ($script:RecoveryDeadline -and (Get-Date) -ge $script:RecoveryDeadline) { return 'Timeout' }
-        if ([datetime]::UtcNow -ge $nextProbe) {
+        if ($now -ge $nextProbe) {
+            if ((Get-PhysicalLink) -ne 'Campus') { return 'LinkChanged' }
             Update-LoginGuard
             if (Test-Internet) { return 'Online' }
-            $nextProbe = [datetime]::UtcNow.AddSeconds(6)
+            $nextProbe = (Get-Date).ToUniversalTime().AddSeconds(6)
         }
         $sample = Get-LoginSample
-        if (-not $sample -and [datetime]::UtcNow -ge $showAfter) {
+        if ($script:lastLoginRead -eq 'connected') { return 'ClientConnected' }
+        if (-not $sample) {
+            $state=Update-CampusErrorPage $now
+            if ($state -ne 'Waiting') { return $state }
+        } elseif ($script:pageRecovery) {
+            $script:pageRecovery.Window=[intptr]::Zero
+        }
+        if (-not $sample -and $now -ge $showAfter) {
             if ($script:lastLoginRead -ne $announced) {
                 $hint = switch ($script:lastLoginRead) {
                     'no-window' {'天翼进程正在启动，等待主窗口'}
                     'covered' {'天翼窗口被遮挡，正在重新读取登录页'}
                     'hidden' {'正在显示天翼登录窗口'}
                     'desktop' {'等待可读取的天翼窗口'}
+                    'refresh' {'天翼显示重新探测或刷新按钮，正在核对校园网连接'}
+                    'error' {'天翼显示网络错误，正在复查网卡和客户端页面'}
                     default {'已找到天翼窗口，等待登录表单绘制完成'}
                 }
                 Set-CampusStatus 'loading' $hint
@@ -377,11 +484,14 @@ function Invoke-LoginClick([scriptblock]$BeforeLogin) {
             }
         }
         if (Test-SameLoginSample $previous $sample) {
+            if ((Get-PhysicalLink) -ne 'Campus') { return 'LinkChanged' }
+            if (Test-Internet) { return 'Online' }
             Set-CampusStatus 'ready' '已识别到登录按钮，正在提交认证'
             if (-not (Update-CampusPreferences) -or -not (Confirm-CampusAccount $sample)) {
                 $script:accountPending=$true; return 'AccountPending'
             }
             Update-LoginGuard
+            if ((Get-PhysicalLink) -ne 'Campus') { return 'LinkChanged' }
             if (Test-Internet) { return 'Online' }
             if (Send-RecognizedLogin $sample $false) {
                 Set-CampusStatus 'auth' '已点击登录，等待天翼认证并核验外网'
@@ -395,24 +505,35 @@ function Invoke-LoginClick([scriptblock]$BeforeLogin) {
         Start-Sleep -Milliseconds 650
     }
     $script:loginTimedOut = $true
-    Set-CampusStatus 'error' '等待天翼登录界面超时，本轮未点击'
+    if ($script:pageRecovery.AdapterReady) { Set-CampusStatus 'loading' '天翼尚未显示登录表单，下一轮继续检查刷新按钮' }
+    else { Set-CampusStatus 'error' '等待天翼登录界面超时，本轮未提交认证' }
     return 'Timeout'
 }
 
 function Wait-AuthSettle {
-    $end = [datetime]::UtcNow.AddSeconds($AuthSettleWaitSec)
-    $retryAt = [datetime]::UtcNow.AddSeconds(25)
+    $now=(Get-Date).ToUniversalTime()
+    $end = $now.AddSeconds($AuthSettleWaitSec)
+    $retryAt = $now.AddSeconds(25); $checkPageAt=$now.AddSeconds(3)
     $previous = $null
-    while ([datetime]::UtcNow -lt $end) {
+    while (($now=(Get-Date).ToUniversalTime()) -lt $end) {
         if ($script:RecoveryDeadline -and (Get-Date) -ge $script:RecoveryDeadline) { return $false }
+        if ((Get-PhysicalLink) -ne 'Campus') { $script:settlePage='LinkChanged'; return $false }
         Update-LoginGuard
         if (Test-Internet) { return $true }
-        if ([datetime]::UtcNow -ge $retryAt) {
+        if ($now -ge $checkPageAt) {
             $sample = Get-LoginSample
-            if (Test-SameLoginSample $previous $sample) {
+            $checkPageAt=$now.AddSeconds(3)
+            if ($script:lastLoginRead -eq 'connected') {
+                $script:settlePage='ClientConnected'
+                Set-CampusStatus 'check' '天翼显示已连接，正在等待外网验证'
+            }
+            if ($script:lastLoginRead -in @('refresh','error')) { $script:settlePage='RecoveryPage'; return $false }
+            if ($script:settlePage -ne 'ClientConnected' -and $now -ge $retryAt -and (Test-SameLoginSample $previous $sample)) {
                 if (-not (Update-CampusPreferences) -or -not (Confirm-CampusAccount $sample)) {
                     $script:accountPending=$true; return $false
                 }
+                if ((Get-PhysicalLink) -ne 'Campus') { $script:settlePage='LinkChanged'; return $false }
+                if (Test-Internet) { return $true }
                 if (Send-RecognizedLogin $sample $true) {
                     Set-CampusStatus 'auth' '天翼仍显示登录按钮，已重新提交，等待认证'
                     $retryAt = [datetime]::MaxValue
@@ -462,10 +583,11 @@ function Wait-AdapterUp([int]$TimeoutSec = 45) {
 function Repair-NicAdapter {
     Log ('禁用并重新启用网卡: ' + $AdapterName)
     try {
-        $ad = Get-NetAdapter -Name $AdapterName -ErrorAction Stop
-        if ($ad.Status -eq 'Disabled') { return $false }
+        $found = @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object Name -eq $AdapterName)
+        if ($found.Count -ne 1 -or $found[0].Status -ne 'Up') { return $false }
+        $ad=$found[0]
         Write-CampusFile (Join-Path $Root 'adapter-recovery.txt') ([string]$ad.InterfaceGuid)
-        Disable-NetAdapter -Name $AdapterName -Confirm:$false -ErrorAction Stop
+        $ad | Disable-NetAdapter -Confirm:$false -ErrorAction Stop
         Start-Sleep -Seconds 4
     } catch {
         Log ('网卡操作失败: ' + $_.Exception.Message)
@@ -497,60 +619,59 @@ function Restore-OwnedAdapter {
 function Invoke-CampusRecovery([switch]$RepairProxy,[scriptblock]$BeforeLogin) {
     $lock = Get-AuthenticationLock
     if (-not $lock) { return $false }
-    $script:loginTimedOut = $false; $script:accountPending = $false
+    $script:loginTimedOut = $false; $script:accountPending = $false; $script:settlePage=$null
     $script:submittedWindow = [intptr]::Zero
     try {
-        if (-not (Restore-AuthNetworkContext $AutoNetworkStatePath)) { return $false }
         if (-not (Update-CampusPreferences)) { return $false }
-        if (-not $script:CampusPreferences.ProxyEnabled -and -not (Restore-AuthNetworkContext $NetworkStatePath)) { return $false }
         if (-not (Wait-AdapterUp -TimeoutSec 45)) { return $false }
         if ($script:CampusPreferences.ProxyEnabled) {
-            if (Test-Path -LiteralPath $NetworkStatePath) {
-                Update-AuthNetworkContext $NetworkStatePath $Config.clash_config_path
+            $pending = Get-PendingCampusProxyPaths | Select-Object -First 1
+            if ($pending) {
+                Update-AuthNetworkContext $pending $Config.clash_config_path
             } else { Enter-AuthNetworkContext $NetworkStatePath $Config.clash_config_path -RepairProxy:$RepairProxy }
         }
-        if (Test-Internet) { return $true }
+        if (Test-Internet) { $script:pageRecovery=$null; return $true }
         if ($RepairProxy) { return $false }
         for ($stage = 1; $stage -le 2; $stage++) {
-            if ($stage -eq 2) {
-                if (($script:RecoveryDeadline -and (Get-Date) -ge $script:RecoveryDeadline) -or (Get-PhysicalLink) -ne 'Campus') { return $false }
-                if (Test-Internet) { return $true }
-                if (((Get-Date)-$script:lastBounce).TotalSeconds -le $NicBounceCooldown) { return $false }
-                $script:lastBounce = Get-Date
-                Set-CampusStatus 'adapter' '认证未通过，正在重新连接校园网网卡'
-                if (-not (Repair-NicAdapter)) { return $false }
-                Send-Toast '已重启网卡，正在重新登录'
-                if (Test-Internet) { return $true }
+            if ($stage -eq 2 -and $script:settlePage -ne 'RecoveryPage') {
+                if ($script:pageRecovery.AdapterReady) { return $false }
+                $reset=Invoke-CampusAdapterReset
+                if ($reset -eq 'Online') { $script:pageRecovery=$null; return $true }
+                if ($reset -ne 'Ready') { return $false }
+                if (Test-Internet) { $script:pageRecovery=$null; return $true }
             }
-            Restart-Client -ForceRestart:($stage -eq 2 -or $script:retryClient)
+            if ($script:settlePage -ne 'RecoveryPage') {
+                Restart-Client -ForceRestart:($stage -eq 2 -or $script:retryClient)
+            }
+            $script:settlePage=$null
             $script:retryClient = $false
             Update-LoginGuard
             $result = Invoke-LoginClick
             if ($result -eq 'Timeout') {
-                $script:retryClient = $script:lastLoginRead -in @('no-window','no-glyph')
-                if ($script:lastLoginRead -eq 'no-glyph') {
-                    $script:readMisses++
-                    if ($stage -eq 1 -and $script:readMisses -ge 2) { continue }
-                } else { $script:readMisses = 0 }
+                $script:retryClient = $script:lastLoginRead -eq 'no-window'
                 return $false
             }
-            $script:readMisses=0
-            if ($result -eq 'Online') { return $true }
+            if ($result -in @('LinkChanged','ClientConnected','Online')) {
+                $script:pageRecovery=$null
+                return $result -eq 'Online'
+            }
             if ($result -ne 'Submitted') { return $false }
             if (Wait-AuthSettle) {
+                $script:pageRecovery=$null
                 if ($script:submittedWindow -ne [intptr]::Zero -and $script:submittedWindow -in @(Get-CampusWindows)) {
                     [CampusRecovery.LoginScreen]::Minimize($script:submittedWindow)
                 }
                 return $true
             }
             if ($script:accountPending) { return $false }
+            if ($script:settlePage -in @('LinkChanged','ClientConnected')) { $script:pageRecovery=$null; return $false }
         }
         return $false
     } catch {
         Log ('校园网恢复中断：'+$_.Exception.GetType().Name)
         return $false
     } finally {
-        try { [void](Restore-AuthNetworkContext $NetworkStatePath) }
+        try { [void](Restore-PendingCampusProxy) }
         finally { Release-AuthenticationLock $lock }
     }
 }
@@ -599,7 +720,7 @@ function Invoke-ReconnectSelfTest([string]$Id, [datetime]$Deadline) {
             if ($mode -ne $originalMode -or (Test-ClashTunActive) -ne $originalTun -or
                 (Get-SystemProxyValue 'ProxyEnable').value -ne $originalProxy) { throw 'Original proxy/TUN settings do not match.' }
         }
-        if (-not (Wait-InternetHttp -Targets $HttpProbeTargets -TimeoutMs $ProbeTimeoutMs -Deadline $Deadline)) {
+        if (-not (Wait-InternetHttp -Targets $HttpProbeTargets -TimeoutMs $ProbeTimeoutMs -Deadline $Deadline -AdapterName $AdapterName)) {
             throw 'The direct internet probe failed after authentication.'
         }
         if ((Get-Date) -ge $Deadline) { throw 'Three-minute deadline reached.' }
@@ -662,8 +783,9 @@ function Invoke-CommandFile {
             } catch { Log 'enable-adapter: failed' }
         }
         'bounce' {
-            $script:lastBounce = Get-Date
+            Set-AdapterResetStamp (Get-Date) $false
             $ok = Repair-NicAdapter
+            if ($ok) { Set-AdapterResetStamp (Get-Date) $true }
             Log ('命令bounce执行完毕, 结果: ' + $ok)
         }
         'click' {
@@ -727,7 +849,7 @@ if ($Check) {
         Write-Output ('Clash Verge: ' + (Get-SelectedVergeExecutable $Config.clash_config_path))
     } elseif (-not $settingsRead) { Write-Output '校园网设置暂时不可读' }
     Write-Output ('校园网物理链路: ' + (Get-PhysicalLink))
-    Write-Output '探活:   HTTP 状态码 + 正文校验 (禁用请求代理/重定向/缓存)'
+    Write-Output '探活:   绑定校园网网卡和 IPv4，直连校验 HTTP 状态码与正文'
     Write-Output ('代理联动: ' + [bool]$script:CampusPreferences.ProxyEnabled + '  待恢复设置: ' + (Test-Path -LiteralPath $NetworkStatePath))
     Write-Output ('网卡:   ' + $AdapterName + ' -> ' + $adStatus)
     Write-Output ('客户端: ' + [bool](Get-Process -Name $ClientProc -ErrorAction SilentlyContinue) +
@@ -773,7 +895,7 @@ if (-not $ownsMutex) {
 }
 
 # ---------- 主循环 ----------
-Log '===== 校园网看门狗启动 v1.7.0 ====='
+Log '===== 校园网看门狗启动 v1.7.1 ====='
 $script:fails = 0
 $script:nextProxyRepair = [datetime]::MinValue
 $script:verifyAfterWake = $true
@@ -789,7 +911,7 @@ try {
         exit 1
     }
     $trayReady = [CampusRecovery.StatusTray]::Start((Join-Path $Root 'status.txt'))
-    Write-CampusFile (Join-Path $Root 'ready.txt') ('1.7.0|'+$PID+'|'+$trayReady+'|'+[datetime]::UtcNow.Ticks)
+    Write-CampusFile (Join-Path $Root 'ready.txt') ('1.7.1|'+$PID+'|'+$trayReady+'|'+[datetime]::UtcNow.Ticks)
     Set-CampusStatus 'check' '正在检查校园网连接'
     $wake = $false
     while ($true) {
@@ -808,6 +930,6 @@ try {
         $wake = (Wait-MonitorDelay $delay) -or $gap
     }
 } finally {
-    try { [void](Restore-AuthNetworkContext $NetworkStatePath) }
+    try { [void](Restore-PendingCampusProxy) }
     finally { $script:LoginGlyph.Dispose(); $mutex.ReleaseMutex(); $mutex.Dispose() }
 }

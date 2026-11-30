@@ -5,7 +5,7 @@ $package = $PSScriptRoot
 $target = Get-InstallDir (Get-ConsoleUser)
 $auto = Get-CompanionPath $target
 $taskName = 'CampusNetWatchdog'
-$version = '1.7.0'
+$version = '1.7.1'
 $files = Get-CampusProgramFiles
 $report = [pscustomobject]@{Stage='检查更新包'; LogFile=$null; Warning=''; Rollback=''; Backup=''}
 
@@ -54,8 +54,6 @@ function Invoke-CampusUpdate($Task,[string]$Package,[string]$Target,[string]$Aut
     $lock = Get-AuthenticationLock -TimeoutMs 180000
     if (-not $lock) { throw '天翼仍在认证，升级尚未开始。' }
     $backup = Join-Path $Target ('backups\'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+$PID)
-    $journal = Join-Path $Target 'proxy-recovery.json'
-    $otherJournal = Join-Path (Split-Path -Parent $Auto) 'proxy-recovery.json'
     $stopped = $false; $replaced = [Collections.Generic.List[string]]::new()
     $changedTask = $false
     $missingDirs = @('ui','tools' | ForEach-Object { Join-Path $Target $_ } | Where-Object { -not [IO.Directory]::Exists($_) })
@@ -82,9 +80,6 @@ function Invoke-CampusUpdate($Task,[string]$Package,[string]$Target,[string]$Aut
         while ((Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath -ErrorAction Stop).State -eq 'Running') {
             if ([datetime]::UtcNow -ge $stopUntil) { throw '原看门狗仍在退出。' }
             Start-Sleep -Milliseconds 350
-        }
-        foreach ($pending in @($journal,$otherJournal)) {
-            if ([IO.File]::Exists($pending) -and -not (Restore-AuthNetworkContext $pending)) { throw '上次认证留下的代理设置仍在恢复。' }
         }
         Set-UpdateStage $Report '安装新版程序文件'
         foreach ($name in $Files) {
