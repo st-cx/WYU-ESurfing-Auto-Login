@@ -255,6 +255,10 @@ try {
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
         Copy-Item -LiteralPath (Join-Path $Here $name) -Destination $destination -Force
     }
+    $resident=Join-Path $installDir 'CampusNetMonitor.exe'
+    $image=New-CampusResidentImage $Here
+    Initialize-CampusNative
+    Write-BytesAtomically $resident $image
     if (-not $useSavedConfig) {
         # 生成 config.json (保留用户已调过的其它项)
         $cfg = [ordered]@{}
@@ -292,9 +296,7 @@ try {
     }
 
     Info '注册计划任务 (登录时自启, 最高权限)...'
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-        -Argument ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' +
-                   (Join-Path $installDir 'watchdog.ps1') + '"')
+    $action = New-ScheduledTaskAction -Execute $resident
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $consoleUser
     $trigger.Delay = 'PT0S'
     $principal = New-ScheduledTaskPrincipal -UserId $consoleUser -LogonType Interactive -RunLevel Highest

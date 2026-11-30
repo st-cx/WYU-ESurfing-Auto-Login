@@ -25,11 +25,19 @@ param(
     [switch]$Embedded,        # 由现有开机任务调用同一套恢复流程
     [switch]$Check,           # 仅探活, 不修改代理/客户端/网卡
     [switch]$RecoverOnce,     # 仅执行一次自动恢复 (排障/验收用)
-    [switch]$RestoreNetwork   # 仅恢复上次认证临时修改的代理设置
+    [switch]$RestoreNetwork,  # 仅恢复上次认证临时修改的代理设置
+    [switch]$ResidentWorker,
+    [switch]$Routine,
+    [string]$ResidentPipe,
+    [int]$ResidentParent
 )
 
 $ErrorActionPreference = 'Continue'
 $Root = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not ($Embedded -or $Check -or $RecoverOnce -or $RestoreNetwork -or $ResidentWorker)) {
+    $resident=Join-Path $Root 'CampusNetMonitor.exe'
+    if ([IO.File]::Exists($resident)) { Start-Process -FilePath $resident -WorkingDirectory $Root -WindowStyle Hidden; return }
+}
 
 # ---------- 默认配置 (脚本目录下 config.json 可覆盖) ----------
 $Config = [ordered]@{
@@ -66,11 +74,7 @@ $Config = [ordered]@{
     login_ready_timeout_sec = 100
     auth_settle_wait_sec    = 75
     clash_config_path       = ''
-    http_probe_targets      = @(
-        @{ url = 'http://connect.rom.miui.com/generate_204'; status = 204; body = '' },
-        @{ url = 'http://wifi.vivo.com.cn/generate_204'; status = 204; body = '' },
-        @{ url = 'http://www.msftconnecttest.com/connecttest.txt'; status = 200; body = 'Microsoft Connect Test' }
-    )
+    http_probe_targets      = $null
 }
 $configPath = Join-Path $Root 'config.json'
 if ($Check -and -not (Test-Path -LiteralPath $configPath)) {
@@ -103,8 +107,9 @@ $NicBounceCooldown  = [int]$Config.nic_bounce_cooldown_sec
 $ClientStartWaitSec = [Math]::Max(0,[int]$Config.client_start_wait_sec)
 $LoginReadyTimeout = [Math]::Max(10,[int]$Config.login_ready_timeout_sec)
 $AuthSettleWaitSec  = [int]$Config.auth_settle_wait_sec
-$HttpProbeTargets   = $Config.http_probe_targets
 . (Join-Path $Root 'network.ps1')
+if ($null -eq $Config.http_probe_targets) { $Config.http_probe_targets=@(Get-CampusDefaultHttpTargets) }
+$HttpProbeTargets=$Config.http_probe_targets
 . (Join-Path $Root 'settings-store.ps1')
 . (Join-Path $Root 'monitor.ps1')
 $script:CampusRestoreNetworkConfig = $Config
@@ -841,6 +846,46 @@ if ($HasPhysRef) {
 $script:lastBounce = [datetime]::MinValue
 if ($Embedded) { return }
 
+if ($ResidentWorker) {
+    $channel=[CampusRecovery.WorkerChannel]::Connect($ResidentPipe,$ResidentParent)
+    if (-not $channel) { exit 2 }
+    Initialize-CampusDirectProbe
+    $script:fails=0; $script:nextProxyRepair=[datetime]::MinValue
+    [void](Update-CampusPreferences -Quiet)
+    $script:verifyAfterWake=-not $Routine; $script:campusWasUsable=$Routine.IsPresent
+    while ($true) {
+        if ([CampusRecovery.StatusTray]::TakeWake()) {
+            $script:verifyAfterWake=$true; $script:fails=0; $script:nextProxyRepair=[datetime]::MinValue
+        }
+        $signature=[CampusRecovery.InterfaceHttpProbe]::Snapshot($AdapterName).Signature
+        $delay=Invoke-MonitorPass
+        if ($script:idlePhase) {
+            $plan=[ordered]@{Phase=$script:idlePhase; Adapter=$AdapterName; Signature=$signature
+                Interval=[int]$delay; Timeout=$ProbeTimeoutMs; Targets=@($HttpProbeTargets | ForEach-Object {
+                    @{Url=[string]$_.url; Status=[int]$_.status; Body=[string]$_.body}
+                }); ProxyEnabled=[bool]$script:CampusPreferences.ProxyEnabled}
+            if ($plan.ProxyEnabled) {
+                $prefPath=Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev\verge.yaml'
+                $plan.VergeStamp=[IO.File]::GetLastWriteTimeUtc($prefPath).Ticks
+            }
+            if ($plan.ProxyEnabled -and $plan.Phase -eq 'online') {
+                $exe=Get-SelectedVergeExecutable $Config.clash_config_path
+                if ($exe) {
+                    $prefs=Read-VergePreferences
+                    $gui=Get-VergeGui $exe | Select-Object -First 1
+                    $plan.VergeExe=$exe; $plan.GuiPid=[int]$gui.Id; $plan.Port=$prefs.port
+                    $plan.Proxy=$prefs.proxy; $plan.Tun=$prefs.tun; $plan.Pac=$prefs.pac
+                }
+            }
+            if ($signature -cne [CampusRecovery.InterfaceHttpProbe]::Snapshot($AdapterName).Signature) { continue }
+            $json=ConvertTo-Json -InputObject $plan -Depth 5 -Compress
+            $channel.SendPlan($json)
+            exit 0
+        }
+        if (Wait-MonitorDelay $delay) { $script:verifyAfterWake=$true; $script:fails=0; $script:nextProxyRepair=[datetime]::MinValue }
+    }
+}
+
 # ---------- 调试模式: 只探活一次 ----------
 if ($Check) {
     $ad = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object Name -eq $AdapterName | Select-Object -First 1
@@ -900,7 +945,7 @@ if (-not $ownsMutex) {
 }
 
 # ---------- 主循环 ----------
-Log '===== 校园网看门狗启动 v1.7.2 ====='
+Log '===== 校园网看门狗启动 v1.8.0 ====='
 $script:fails = 0
 $script:nextProxyRepair = [datetime]::MinValue
 $script:verifyAfterWake = $true
@@ -916,7 +961,7 @@ try {
         exit 1
     }
     $trayReady = [CampusRecovery.StatusTray]::Start((Join-Path $Root 'status.txt'))
-    Write-CampusFile (Join-Path $Root 'ready.txt') ('1.7.2|'+$PID+'|'+$trayReady+'|'+[datetime]::UtcNow.Ticks)
+    Write-CampusFile (Join-Path $Root 'ready.txt') ('1.8.0|'+$PID+'|'+$trayReady+'|'+[datetime]::UtcNow.Ticks)
     Set-CampusStatus 'check' '正在检查校园网连接'
     $wake = $false
     while ($true) {

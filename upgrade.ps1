@@ -5,7 +5,7 @@ $package = $PSScriptRoot
 $target = Get-InstallDir (Get-ConsoleUser)
 $auto = Get-CompanionPath $target
 $taskName = 'CampusNetWatchdog'
-$version = '1.7.2'
+$version = '1.8.0'
 $files = Get-CampusProgramFiles
 $report = [pscustomobject]@{Stage='检查更新包'; LogFile=$null; Warning=''; Rollback=''; Backup=''}
 
@@ -50,6 +50,9 @@ function Wait-InstalledWatchdog($Task,[string]$Target,[string]$Version,[long]$La
 }
 function Invoke-CampusUpdate($Task,[string]$Package,[string]$Target,[string]$Auto,[string[]]$Files,[string]$Version,$Report) {
     $watch = Join-Path $Target 'watchdog.ps1'
+    $resident=Join-Path $Target 'CampusNetMonitor.exe'
+    Set-UpdateStage $Report '生成轻量常驻程序'
+    $image=New-CampusResidentImage $Package
     Set-UpdateStage $Report '等待正在进行的校园网认证结束'
     $lock = Get-AuthenticationLock -TimeoutMs 180000
     if (-not $lock) { throw '天翼仍在认证，升级尚未开始。' }
@@ -65,7 +68,7 @@ function Invoke-CampusUpdate($Task,[string]$Package,[string]$Target,[string]$Aut
         $Report.Backup = $backup
         $oldXml = Export-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath -ErrorAction Stop
         [IO.File]::WriteAllText((Join-Path $backup 'task.xml'),$oldXml,[Text.Encoding]::Unicode)
-        foreach ($name in $Files) {
+        foreach ($name in (@($Files)+'CampusNetMonitor.exe')) {
             $old = Join-Path $Target $name
             if ([IO.File]::Exists($old)) {
                 $backupFile = Join-Path $backup $name
@@ -86,8 +89,14 @@ function Invoke-CampusUpdate($Task,[string]$Package,[string]$Target,[string]$Aut
             Write-BytesAtomically (Join-Path $Target $name) ([IO.File]::ReadAllBytes((Join-Path $Package $name)))
             $replaced.Add($name)
         }
+        Write-BytesAtomically $resident $image
+        $replaced.Add('CampusNetMonitor.exe')
+        if ($Task.Actions[0].Execute -ine $resident) {
+            $changedTask=$true
+            Set-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath -Action (New-ScheduledTaskAction -Execute $resident) -ErrorAction Stop | Out-Null
+        }
         Set-UpdateStage $Report '设置附加唤醒触发器'
-        try { $changedTask = Add-WakeTrigger $Task }
+        try { if (Add-WakeTrigger $Task) { $changedTask=$true } }
         catch {
             $warning = 'Windows 暂未接受登录触发时间或附加唤醒设置，常驻程序仍会检查网络。'
             $Report.Warning = (@($Report.Warning,$warning) | Where-Object { $_ }) -join [Environment]::NewLine

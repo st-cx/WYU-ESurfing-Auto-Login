@@ -298,6 +298,9 @@ namespace CampusRecovery {
         static int pending;
         static Thread ui;
         static void Wake() { Interlocked.Exchange(ref pending,1); WakeEvent.Set(); }
+        public static WaitHandle Signal { get { return WakeEvent; } }
+        public static void NotifyChange() { WakeEvent.Set(); }
+        internal static void RequestWake() { Wake(); }
         public static bool TakeWake() { return Interlocked.Exchange(ref pending,0) != 0; }
         public static bool Wait(int ms) { return WakeEvent.WaitOne(ms); }
         public static bool IsSleepGap(DateTime before, DateTime after) { return (after-before).TotalSeconds > 12; }
@@ -359,12 +362,14 @@ namespace CampusRecovery {
             readonly NotifyIcon icon = new NotifyIcon();
             readonly ContextMenuStrip menu;
             readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+            readonly FileSystemWatcher changes;
+            readonly Control dispatcher = new Control();
+            int queued;
             Icon image;
             TrayCard panel;
             string phase = "check", detail = "正在检查校园网连接。";
             string snapshot;
             bool pinned;
-            DateTime hideAt;
             internal TrayContext(string file) {
                 path = file;
                 menu = MakeSettingsMenu(OpenSettings);
@@ -374,10 +379,27 @@ namespace CampusRecovery {
                 icon.MouseClick += delegate(object sender, MouseEventArgs e) {
                     if (e.Button != MouseButtons.Left) return;
                     if (pinned && panel != null && panel.Visible) { HidePanel(); return; }
+                    Poll();
                     pinned = true;
                     Open(Screen.FromPoint(Cursor.Position).WorkingArea,true);
                 };
-                timer.Interval = 450; timer.Tick += delegate { Poll(); }; timer.Start();
+                timer.Tick += delegate {
+                    if (!pinned && panel!=null && panel.Visible && panel.Bounds.Contains(Cursor.Position)) { timer.Interval=800; return; }
+                    timer.Stop();
+                    if (!pinned && panel!=null) panel.Hide();
+                };
+                var handle=dispatcher.Handle;
+                changes=new FileSystemWatcher(Path.GetDirectoryName(file),Path.GetFileName(file));
+                changes.NotifyFilter=NotifyFilters.FileName|NotifyFilters.LastWrite|NotifyFilters.Size;
+                changes.Changed+=delegate { ScheduleRead(); }; changes.Created+=delegate { ScheduleRead(); };
+                changes.Renamed+=delegate { ScheduleRead(); }; changes.Error+=delegate { ScheduleRead(); };
+                changes.EnableRaisingEvents=true;
+                Poll();
+            }
+            void ScheduleRead() {
+                if (Interlocked.Exchange(ref queued,1)!=0) return;
+                try { dispatcher.BeginInvoke((MethodInvoker)delegate { Interlocked.Exchange(ref queued,0); Poll(); }); }
+                catch (InvalidOperationException) { Interlocked.Exchange(ref queued,0); }
             }
             void OpenSettings(bool add) {
                 try {
@@ -397,14 +419,15 @@ namespace CampusRecovery {
                 var old = image; image = next; icon.Icon = next; if (old != null) old.Dispose();
                 icon.Text = "校园网 · " + title;
             }
-            void HidePanel() { pinned = false; if (panel != null) panel.Hide(); }
+            void HidePanel() { pinned = false; timer.Stop(); if (panel != null) panel.Hide(); }
             void Open(Rectangle area, bool activate) {
                 int dpi = TrayArt.Dpi(area);
                 if (panel == null || panel.WorkArea != area || panel.DisplayDpi != dpi) {
                     if (panel != null) panel.Dispose();
                     panel = MakeStatus(phase,detail,area,dpi); panel.OnDismiss = HidePanel;
                 }
-                hideAt = DateTime.UtcNow.AddSeconds(Math.Max(5,Math.Min(18,3+detail.Length/8)));
+                timer.Stop();
+                if (!pinned) { timer.Interval = 1000*Math.Max(5,Math.Min(18,3+detail.Length/8)); timer.Start(); }
                 if (!panel.Visible) panel.Show();
                 if (activate) panel.Activate();
             }
@@ -422,12 +445,10 @@ namespace CampusRecovery {
                         Open(area,false);
                     } else if (pinned && panel != null && !panel.Visible) { Open(panel.WorkArea,false); }
                 } catch (IOException) {} catch (UnauthorizedAccessException) {}
-                if (!pinned && panel != null && panel.Visible && DateTime.UtcNow >= hideAt &&
-                    !panel.Bounds.Contains(Cursor.Position)) panel.Hide();
             }
             protected override void Dispose(bool disposing) {
                 if (disposing) {
-                    timer.Dispose(); icon.Visible = false; icon.Dispose(); menu.Dispose(); if (image != null) image.Dispose();
+                    changes.Dispose(); dispatcher.Dispose(); timer.Dispose(); icon.Visible = false; icon.Dispose(); menu.Dispose(); if (image != null) image.Dispose();
                     if (panel != null) panel.Dispose();
                 }
                 base.Dispose(disposing);
