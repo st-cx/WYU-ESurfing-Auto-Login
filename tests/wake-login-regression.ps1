@@ -22,7 +22,7 @@ Assert ((Get-PhysicalLink @($nic)) -eq 'Away') 'An off-campus link must remain q
 Write-Output 'PASS: 75-minute resume, delayed DHCP, valid campus lease and off-campus link are distinct.'
 
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'watchdog.ps1'),[ref]$null,[ref]$null)
-foreach ($name in 'Invoke-LoginClick','Test-SameLoginSample') {
+foreach ($name in 'Invoke-LoginClick','Test-SameLoginSample','Update-CampusErrorPage') {
     $def=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
     . ([scriptblock]::Create($def.Extent.Text))
 }
@@ -32,6 +32,7 @@ function Update-CampusPreferences {return $true}
 function Confirm-CampusAccount {return $true}
 function Start-Sleep {}
 function Test-Internet {return $script:online}
+function Get-PhysicalLink {return 'Campus'}
 function Get-LoginSample {
     $script:frames++
     if ($script:frames -in @(3,5,6)) { return [pscustomobject]@{Window=[intptr]42;Point=[Drawing.Point]::new(266,531)} }

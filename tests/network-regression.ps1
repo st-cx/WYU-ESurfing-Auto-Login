@@ -60,10 +60,15 @@ public sealed class CampusProbeFixture : IDisposable {
 $networkFile = Join-Path $RepoRoot 'network.ps1'
 if (Test-Path -LiteralPath $networkFile) { . $networkFile }
 Import-WatchdogFunction 'Test-Internet'
+$AdapterName='Fixture Ethernet'
+function Get-CampusProbeInterface([string]$AdapterName) {
+    if ($AdapterName -ceq 'Fixture Ethernet') {
+        [pscustomobject]@{InterfaceIndex=[Net.NetworkInformation.NetworkInterface]::LoopbackInterfaceIndex;Addresses=[Net.IPAddress[]]@([Net.IPAddress]::Loopback)}
+    }
+}
 $fixture = New-Object CampusProbeFixture
 try {
     $ProbeTimeoutMs = 500
-    $ProbeTargets = @(@{ ip = '127.0.0.1'; port = $fixture.Port })
     $HttpProbeTargets = @(@{
         url = "http://127.0.0.1:$($fixture.Port)/connecttest.txt"
         status = 200

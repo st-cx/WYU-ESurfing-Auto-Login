@@ -1,13 +1,16 @@
 ﻿# Shared network checks. Compatible with Windows PowerShell 5.1; no external modules.
 . (Join-Path $PSScriptRoot 'verge.ps1')
 $script:CampusAuthMutexName = 'Global\CampusNetAuthenticationMutex'
-function Test-InternetHttp {
-    param(
-        [object[]]$Targets = @(
+function Get-CampusDefaultHttpTargets {
+    @(
             @{ url = 'http://connect.rom.miui.com/generate_204'; status = 204; body = '' },
             @{ url = 'http://wifi.vivo.com.cn/generate_204'; status = 204; body = '' },
             @{ url = 'http://www.msftconnecttest.com/connecttest.txt'; status = 200; body = 'Microsoft Connect Test' }
-        ),
+    )
+}
+function Test-InternetHttp {
+    param(
+        [object[]]$Targets = (Get-CampusDefaultHttpTargets),
         [int]$TimeoutMs = 3000,
         [Net.IWebProxy]$Proxy = $null
     )
@@ -45,18 +48,215 @@ function Test-InternetHttp {
     return $false
 }
 
+function Get-CampusProbeInterface([string]$AdapterName) {
+    if ([string]::IsNullOrWhiteSpace($AdapterName)) { return }
+    $matchesName = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.Name -ieq $AdapterName })
+    if ($matchesName.Count -ne 1) { return }
+    $card = $matchesName[0]
+    if ($card.OperationalStatus -ne 'Up' -or $card.NetworkInterfaceType -in @('Tunnel','Loopback')) { return }
+    $props = $card.GetIPProperties()
+    $index = $props.GetIPv4Properties().Index
+    if ($index -le 0) { return }
+    $addresses = @($props.UnicastAddresses | Where-Object {
+        $_.Address.AddressFamily -eq 'InterNetwork' -and $_.DuplicateAddressDetectionState -in @('Preferred','Deprecated') -and
+        -not [Net.IPAddress]::IsLoopback($_.Address) -and $_.Address.ToString() -notmatch '^(0\.|169\.254\.)'
+    } | ForEach-Object { $_.Address })
+    if ($addresses.Count) { [pscustomobject]@{InterfaceIndex=$index; Addresses=[Net.IPAddress[]]$addresses} }
+}
+
+function Initialize-CampusDirectProbe {
+    if ('CampusRecovery.InterfaceHttpProbe' -as [type]) { return }
+    Add-Type -Language CSharp -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading;
+
+namespace CampusRecovery {
+    public static class InterfaceHttpProbe {
+        const int MaxBody = 4096;
+        const int MaxHeaders = 16384;
+        // Winsock IP_UNICAST_IF takes an IPv4 interface index in network byte order.
+        const SocketOptionName UnicastInterface = (SocketOptionName)31;
+
+        static string Line(Stream stream, ref int budget) {
+            var line = new StringBuilder();
+            while (--budget >= 0) {
+                int c = stream.ReadByte();
+                if (c < 0) throw new EndOfStreamException();
+                if (c == 10) return line.ToString().TrimEnd('\r');
+                line.Append((char)c);
+            }
+            throw new InvalidDataException();
+        }
+
+        static bool CopyBody(Stream source, MemoryStream body, long length) {
+            if (length < 0 || length > MaxBody - body.Length) return false;
+            byte[] buffer = new byte[512];
+            while (length > 0) {
+                int n = source.Read(buffer, 0, (int)Math.Min(length, buffer.Length));
+                if (n <= 0) return false;
+                body.Write(buffer, 0, n);
+                length -= n;
+            }
+            return true;
+        }
+
+        static bool Response(Stream stream, int status, string expected) {
+            int budget = MaxHeaders;
+            var parts = Line(stream, ref budget).Split(new char[]{' '}, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2 || (parts[0] != "HTTP/1.0" && parts[0] != "HTTP/1.1") ||
+                parts[1] != status.ToString(CultureInfo.InvariantCulture)) return false;
+            long length = -1;
+            bool chunked = false;
+            string header;
+            while ((header = Line(stream, ref budget)).Length != 0) {
+                int colon = header.IndexOf(':');
+                if (colon <= 0) return false;
+                string key = header.Substring(0, colon).Trim();
+                string value = header.Substring(colon+1).Trim();
+                if (key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) {
+                    if (length >= 0 || !Int64.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out length) || length > MaxBody) return false;
+                } else if (key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) {
+                    if (chunked || !value.Equals("chunked", StringComparison.OrdinalIgnoreCase)) return false;
+                    chunked = true;
+                } else if (key.Equals("Content-Encoding", StringComparison.OrdinalIgnoreCase) && !value.Equals("identity", StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            if (chunked && length >= 0) return false;
+            using (var body = new MemoryStream()) {
+                if (chunked) {
+                    while (true) {
+                        string size = Line(stream, ref budget).Split(';')[0];
+                        int n;
+                        if (!Int32.TryParse(size, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out n) || n < 0) return false;
+                        if (n == 0) break;
+                        if (!CopyBody(stream, body, n) || Line(stream, ref budget).Length != 0) return false;
+                    }
+                } else if (length >= 0) {
+                    if (!CopyBody(stream, body, length)) return false;
+                } else {
+                    var buffer = new byte[512];
+                    int n;
+                    while ((n = stream.Read(buffer, 0, buffer.Length)) > 0) {
+                        if (body.Length + n > MaxBody) return false;
+                        body.Write(buffer, 0, n);
+                    }
+                }
+                body.Position = 0;
+                using (var reader = new StreamReader(body, new UTF8Encoding(false,true), true)) {
+                    return String.Equals(reader.ReadToEnd(), expected, StringComparison.Ordinal);
+                }
+            }
+        }
+
+        static bool VerifyEndpoint(Uri target, int status, string expected, IPAddress source, IPAddress remote, int index, int timeout) {
+            using (var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+            using (var timer = new Timer(delegate { try { socket.Close(); } catch (ObjectDisposedException) {} }, null, timeout, Timeout.Infinite)) {
+                socket.SetSocketOption(SocketOptionLevel.IP, UnicastInterface, IPAddress.HostToNetworkOrder(index));
+                socket.Bind(new IPEndPoint(source, 0));
+                socket.Connect(new IPEndPoint(remote, target.Port));
+                using (var network = new NetworkStream(socket)) {
+                    SslStream tls = null;
+                    try {
+                        Stream wire = network;
+                        if (target.Scheme == Uri.UriSchemeHttps) {
+                            tls = new SslStream(network, true);
+                            tls.AuthenticateAsClient(target.IdnHost);
+                            wire = tls;
+                        }
+                        string host = target.IdnHost + (target.IsDefaultPort ? "" : ":" + target.Port.ToString(CultureInfo.InvariantCulture));
+                        byte[] request = Encoding.ASCII.GetBytes("GET " + target.PathAndQuery + " HTTP/1.1\r\nHost: " + host +
+                            "\r\nConnection: close\r\nAccept-Encoding: identity\r\nCache-Control: no-cache\r\n\r\n");
+                        wire.Write(request, 0, request.Length);
+                        using (var buffered = new BufferedStream(wire, 4096)) { return Response(buffered, status, expected); }
+                    } finally { if (tls != null) tls.Dispose(); }
+                }
+            }
+        }
+
+        public static bool Verify(int index, IPAddress[] sources, Uri target, int status, string expected, int timeout) {
+            if (index <= 0 || sources == null || sources.Length == 0 || timeout <= 0 || expected == null || expected.Length > 512 ||
+                status < 200 || status >= 300 || !target.IsAbsoluteUri || target.UserInfo.Length != 0 ||
+                (target.Scheme != Uri.UriSchemeHttp && target.Scheme != Uri.UriSchemeHttps)) return false;
+            var timer = Stopwatch.StartNew();
+            var localAddresses = new HashSet<IPAddress>();
+            var selectedAddresses = new HashSet<IPAddress>();
+            foreach (var card in NetworkInterface.GetAllNetworkInterfaces()) {
+                if (!card.Supports(NetworkInterfaceComponent.IPv4)) continue;
+                var properties = card.GetIPProperties();
+                var ipv4 = properties.GetIPv4Properties();
+                foreach (var unicast in properties.UnicastAddresses) {
+                    localAddresses.Add(unicast.Address);
+                    if (ipv4 != null && ipv4.Index == index && card.OperationalStatus == OperationalStatus.Up)
+                        selectedAddresses.Add(unicast.Address);
+                }
+            }
+            if (selectedAddresses.Count == 0) return false;
+            IPAddress host;
+            IPAddress[] remotes;
+            if (IPAddress.TryParse(target.IdnHost, out host)) remotes = new[]{host};
+            else {
+                var lookup = Dns.GetHostAddressesAsync(target.IdnHost);
+                if (!lookup.Wait(timeout)) return false;
+                remotes = lookup.Result;
+            }
+            foreach (var remote in remotes) {
+                if (remote.AddressFamily != AddressFamily.InterNetwork || remote.Equals(IPAddress.Any) || remote.GetAddressBytes()[0] >= 224) continue;
+                foreach (var source in sources) {
+                    if (source.AddressFamily != AddressFamily.InterNetwork || !selectedAddresses.Contains(source) ||
+                        (!IPAddress.IsLoopback(source) && (IPAddress.IsLoopback(remote) || localAddresses.Contains(remote)))) continue;
+                    int remaining = timeout - (int)timer.ElapsedMilliseconds;
+                    if (remaining <= 0) return false;
+                    try { if (VerifyEndpoint(target, status, expected, source, remote, index, remaining)) return true; }
+                    catch (IOException) {} catch (SocketException) {} catch (ObjectDisposedException) {} catch (System.Security.Authentication.AuthenticationException) {}
+                }
+            }
+            return false;
+        }
+    }
+}
+'@ | Out-Null
+}
+
+function Test-CampusDirectInternet {
+    param([string]$AdapterName,[object[]]$Targets=(Get-CampusDefaultHttpTargets),[int]$TimeoutMs=3000)
+    try {
+        $selected = Get-CampusProbeInterface $AdapterName
+        if (-not $selected -or $TimeoutMs -le 0) { return $false }
+        Initialize-CampusDirectProbe
+        foreach ($target in $Targets) {
+            try {
+                if ([CampusRecovery.InterfaceHttpProbe]::Verify($selected.InterfaceIndex,$selected.Addresses,[uri]$target.url,
+                    [int]$target.status,[string]$target.body,$TimeoutMs)) { return $true }
+            } catch { continue }
+        }
+    } catch { return $false }
+    return $false
+}
+
 function Write-NetworkLog([string]$Message) {
     if (Get-Command Log -CommandType Function -ErrorAction SilentlyContinue) { Log $Message }
     else { Write-Verbose $Message }
 }
 
 function Wait-InternetHttp {
-    param([object[]]$Targets, [int]$TimeoutMs = 2000, [int]$TimeoutSec = 30, [datetime]$Deadline = [datetime]::MaxValue)
+    param([object[]]$Targets, [int]$TimeoutMs = 2000, [int]$TimeoutSec = 30, [datetime]$Deadline = [datetime]::MaxValue,
+        [string]$AdapterName)
     $limit = (Get-Date).AddSeconds($TimeoutSec)
     if ($Deadline -lt $limit) { $limit = $Deadline }
     $successes = 0
     while ((Get-Date) -lt $limit) {
-        $online = if ($Targets) { Test-InternetHttp -Targets $Targets -TimeoutMs $TimeoutMs }
+        $online = if ($PSBoundParameters.ContainsKey('AdapterName')) {
+            if ($Targets) { Test-CampusDirectInternet -AdapterName $AdapterName -Targets $Targets -TimeoutMs $TimeoutMs }
+            else { Test-CampusDirectInternet -AdapterName $AdapterName -TimeoutMs $TimeoutMs }
+        } elseif ($Targets) { Test-InternetHttp -Targets $Targets -TimeoutMs $TimeoutMs }
                   else { Test-InternetHttp -TimeoutMs $TimeoutMs }
         if ($online) { $successes++ } else { $successes = 0 }
         if ($successes -ge 2) { return $true }
@@ -243,6 +443,26 @@ function Release-AuthenticationLock($Mutex) {
     if ($Mutex) { try { $Mutex.ReleaseMutex() } finally { $Mutex.Dispose() } }
 }
 
+function Get-PhysicalLink([object[]]$Interfaces = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+    $nic = $Interfaces |
+        Where-Object Name -eq $AdapterName | Select-Object -First 1
+    if (-not $nic -or $nic.OperationalStatus -ne 'Up') { return 'Waiting' }
+    $props = $nic.GetIPProperties()
+    $addresses = @($props.UnicastAddresses | Where-Object {
+        $_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address -notmatch '^(0\.|127\.|169\.254\.)' -and
+        $_.DuplicateAddressDetectionState -notin @('Tentative','Duplicate','Invalid')
+    } | ForEach-Object {$_.Address.ToString()})
+    if ($addresses.Count -eq 0) { return 'Waiting' }
+    if (-not $CampusGuard) { return 'Campus' }
+    foreach ($address in $addresses) {
+        foreach ($prefix in $CampusIpPrefixes) { if ($address.StartsWith($prefix)) { return 'Campus' } }
+    }
+    $gws = @($props.GatewayAddresses | ForEach-Object {$_.Address.ToString()})
+    foreach ($gw in $CampusGateways) { if ($gws -contains $gw) { return 'Campus' } }
+    if (-not $gws.Count) { return 'Waiting' }
+    return 'Away'
+}
+
 function Get-LegacyCfwState($Controller) {
     if (-not (Test-ClashTunActive)) { return $null }
     $app = Get-Process -Name 'Clash for Windows' -ErrorAction SilentlyContinue |
@@ -395,11 +615,34 @@ function Update-AuthNetworkContext([string]$StatePath, [string]$ClashConfigPath 
     Write-NetworkLog 'Authentication: Clash is temporarily DIRECT; TUN is confirmed inactive.'
 }
 
+function Test-CampusProxyRestoreReady {
+    # Maintenance and older companion callers can use this module without a running watchdog.
+    # They must meet the same condition before starting a saved GUI, service or TUN.
+    try {
+        $cfg = $script:CampusRestoreNetworkConfig
+        if (-not $cfg) {
+            $path = Join-Path $env:LOCALAPPDATA 'CampusNetWatchdog\config.json'
+            $cfg = [IO.File]::ReadAllText($path) | ConvertFrom-Json -ErrorAction Stop
+        }
+        $AdapterName = [string]$cfg.adapter_name
+        $CampusGuard = [bool]$cfg.campus_guard
+        $CampusIpPrefixes = @($cfg.campus_ip_prefixes | Where-Object { $_ })
+        $CampusGateways = @($cfg.campus_gateways | Where-Object { $_ })
+        if ($CampusIpPrefixes.Count -eq 0 -and $CampusGateways.Count -eq 0) { $CampusGuard=$false }
+        if (-not $AdapterName -or (Get-PhysicalLink) -ne 'Campus') { return $false }
+        $probe = @{AdapterName=$AdapterName}
+        if ($cfg.http_probe_targets) { $probe.Targets=$cfg.http_probe_targets }
+        if ($cfg.probe_timeout_ms -gt 0) { $probe.TimeoutMs=$cfg.probe_timeout_ms }
+        return (Test-CampusDirectInternet @probe)
+    } catch { return $false }
+}
+
 function Restore-AuthNetworkContext([string]$StatePath) {
     if (-not (Test-Path -LiteralPath $StatePath)) { return $true }
     $authLock = Get-AuthenticationLock
     if (-not $authLock) { return $false }
     try {
+        if (-not (Test-CampusProxyRestoreReady)) { return $false }
         $state = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
         if ($state.version -eq 2) {
             try {

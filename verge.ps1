@@ -202,7 +202,7 @@ function Open-VergeGui([string]$Exe) {
 }
 
 function Restore-VergeContext([string]$StatePath,$State) {
-    Set-CampusStatus 'restore' '正在恢复 Clash Verge，核对系统代理和 TUN'
+    Set-CampusStatus 'restore' '校园网直连已验证，正在恢复 Clash Verge'
     Save-VergeLanChanges $StatePath $State (Read-LanSettings)
     $saved = Convert-LanSnapshot $State.lan -Open
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -216,7 +216,10 @@ function Restore-VergeContext([string]$StatePath,$State) {
         if ($service.Status -ne 'Running') { Start-Service -InputObject $service -ErrorAction Stop }
     }
     if ($State.restart_gui) {
-        if (-not (Get-VergeGui $State.exe)) { Open-VergeGui $State.exe }
+        if (-not (Get-VergeGui $State.exe)) {
+            if (-not (Test-CampusProxyRestoreReady)) { throw '校园网直连已中断，等待联网后再启动 Verge。' }
+            Open-VergeGui $State.exe
+        }
         $until = [datetime]::UtcNow.AddSeconds(30)
         do {
             if ((Get-VergeGui $State.exe) -and (Test-VergePort $State.port)) { break }

@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 . (Join-Path $RepoRoot 'monitor.ps1')
 $script:readCredential=(Get-Command Get-CampusCredential -CommandType Function).ScriptBlock
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'watchdog.ps1'),[ref]$null,[ref]$null)
-foreach($name in 'Invoke-LoginClick','Test-SameLoginSample','Send-RecognizedLogin'){
+foreach($name in 'Invoke-LoginClick','Test-SameLoginSample','Send-RecognizedLogin','Update-CampusErrorPage'){
     $def=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
     . ([scriptblock]::Create($def.Extent.Text))
 }
@@ -40,6 +40,7 @@ function Get-CampusCredential {
 function Set-CampusStatus($phase,$message){$script:messages+=$message}
 function Log($message){$script:messages+=$message}
 function Test-Internet {return $false}
+function Get-PhysicalLink {return 'Campus'}
 function Update-LoginGuard {}
 function Get-LoginSample {return $script:sample}
 function Get-CampusWindows {return [intptr]73}

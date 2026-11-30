@@ -1,6 +1,7 @@
 ﻿param([string]$RepoRoot = (Split-Path -Parent $PSScriptRoot))
 $ErrorActionPreference='Stop'
 . (Join-Path $RepoRoot 'network.ps1')
+function Test-CampusProxyRestoreReady { return $true }
 Initialize-CampusNative
 $scratch=Join-Path ([IO.Path]::GetTempPath()) ('campus-verge-life-'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($scratch)
