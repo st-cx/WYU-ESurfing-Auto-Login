@@ -119,6 +119,7 @@ function Invoke-SingleConnection([scriptblock]$BeforeLogin,[ref]$OffCampus) {
 }
 
 function Invoke-MonitorPass {
+    $script:idlePhase=$null
     $lock = Get-AuthenticationLock
     if (-not $lock) { return 3 }
     try {
@@ -129,11 +130,13 @@ function Invoke-MonitorPass {
         if ($link -eq 'Waiting') {
             $script:fails = 0; $script:campusWasUsable = $false; $script:retryClient = $false
             Set-CampusStatus 'adapter' ('等待 '+$AdapterName+' 就绪并取得 IPv4 地址')
+            $script:idlePhase='waiting'
             return 3
         }
         if ($link -eq 'Away') {
             $script:fails = 0; $script:campusWasUsable = $false; $script:pageRecovery=$null; $script:retryClient = $false; $script:outageAnnounced = $false
             Set-CampusStatus 'away' '当前处于其他网络，等待接入校园网'
+            $script:idlePhase='away'
             return $AwayCheckIntervalSec
         }
         $direct = Test-Internet
@@ -150,6 +153,7 @@ function Invoke-MonitorPass {
             $script:pageRecovery=$null; $script:retryClient = $false
             if ($script:outageAnnounced) { Send-Toast '校园网已恢复上网'; $script:outageAnnounced = $false }
             Set-CampusStatus 'online' '校园网已联网，正在监测'
+            $script:idlePhase='online'
             return $CheckIntervalSec
         }
         if ($script:lastProbeWasProxy -ne [bool]$proxyFault) { $script:fails = 0 }
@@ -181,6 +185,7 @@ function Invoke-MonitorPass {
             $script:pageRecovery=$null; $script:retryClient = $false
             if ($script:outageAnnounced) { Send-Toast '校园网已恢复上网'; $script:outageAnnounced = $false }
             Set-CampusStatus 'online' '校园网已恢复，外网验证通过'
+            $script:idlePhase='online'
             return $CheckIntervalSec
         }
         if (-not $recovered) {

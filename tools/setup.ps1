@@ -23,7 +23,13 @@ function Get-InstallDir([string]$consoleUser) {
 
 function Get-CampusTask([string]$Name,[string]$Watch) {
     $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
-    if ($task -and -not ($task.Actions | Where-Object { $_.Arguments -and $_.Arguments.IndexOf($Watch,[StringComparison]::OrdinalIgnoreCase) -ge 0 })) {
+    if (-not $task) { return }
+    $actions=@($task.Actions)
+    $resident=Join-Path ([IO.Path]::GetDirectoryName($Watch)) 'CampusNetMonitor.exe'
+    $action=$actions[0]
+    $legacy=([IO.Path]::GetFileName([string]$action.Execute) -ieq 'powershell.exe' -and
+        [string]$action.Arguments -match ('(?i)(?:^|\s)-File\s+(?:"'+[regex]::Escape($Watch)+'"|'+[regex]::Escape($Watch)+')\s*$'))
+    if ($actions.Count -ne 1 -or (-not $legacy -and ($action.Execute -ine $resident -or $action.Arguments))) {
         throw '已有同名计划任务指向其他安装目录。请核对当前登录用户。'
     }
     return $task
@@ -36,10 +42,27 @@ function Get-CompanionPath([string]$InstallDir) {
 
 function Get-CampusProgramFiles {
     # Only program files belong to the public update. Accounts, calibration and settings are user data.
-    return @('ui\LoginScreen.cs','ui\LanProxy.cs','ui\StatusTray.cs','ui\login-glyph.png',
+    return @('ui\LoginScreen.cs','ui\LanProxy.cs','ui\StatusTray.cs','ui\InterfaceHttpProbe.cs','ui\Resident.cs','ui\login-glyph.png',
         'verge.ps1','network.ps1','monitor.ps1','watchdog.ps1','settings-store.ps1',
         '校园网设置.cmd','tools\settings.ps1','设置默认账号.cmd','tools\set-default-account.ps1',
         '校准按钮坐标.bat','tools\calibrate.ps1','tools\uia-probe.ps1')
+}
+
+function New-CampusResidentImage([string]$Package) {
+    $compiler=@('Framework64','Framework') | ForEach-Object {
+        Join-Path $env:WINDIR ('Microsoft.NET\'+$_+'\v4.0.30319\csc.exe')
+    } | Where-Object { [IO.File]::Exists($_) } | Select-Object -First 1
+    if (-not $compiler) { throw '未找到 Windows .NET Framework C# 编译器。' }
+    $directory=Join-Path ([IO.Path]::GetTempPath()) ('campus-build-'+[guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($directory)
+    $output=Join-Path $directory 'CampusNetMonitor.exe'
+    try {
+        $sources=@('Resident.cs','InterfaceHttpProbe.cs','StatusTray.cs','LoginScreen.cs','LanProxy.cs') |
+            ForEach-Object { Join-Path (Join-Path $Package 'ui') $_ }
+        $details=& $compiler /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 /utf8output /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Runtime.Serialization.dll ('/out:'+$output) @sources
+        if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($output)) { throw ('托盘程序编译失败。'+($details -join ' ')) }
+        return ,([IO.File]::ReadAllBytes($output))
+    } finally { if ([IO.File]::Exists($output)) { [IO.File]::Delete($output) }; [IO.Directory]::Delete($directory) }
 }
 
 function Assert-PowerShellSource([string]$Text,[string]$Name) {

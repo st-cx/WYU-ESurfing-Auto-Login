@@ -63,6 +63,9 @@ try {
     function Test-InternetHttp { param($Targets,$TimeoutMs) $script:genericCalls++; return $true }
     $fixture.Reply="HTTP/1.1 200 OK`r`nContent-Length: 8`r`nConnection: close`r`n`r`nverified"
     Assert-Probe (Test-CampusDirectInternet -AdapterName 'Fixture NIC' -Targets @($good) -TimeoutMs 1200) 'Bound IPv4 request did not reach the loopback server.'
+    $snapshot=[CampusRecovery.InterfaceSnapshot]::new()
+    $snapshot.Index=$loop; $snapshot.Sources=[Net.IPAddress[]]@([Net.IPAddress]::Loopback)
+    Assert-Probe ([CampusRecovery.InterfaceHttpProbe]::VerifySnapshot($snapshot,[uri]$url,200,'verified',1200)) 'The resident snapshot path missed a verified response.'
     $before=$fixture.Requests
     foreach($nic in @('','missing NIC','Wrong NIC index','Other NIC address')) {
         Assert-Probe (-not (Test-CampusDirectInternet -AdapterName $nic -Targets @($good) -TimeoutMs 300)) 'Wrong or missing interface incorrectly used a working route.'
@@ -70,6 +73,7 @@ try {
     Assert-Probe ($fixture.Requests -eq $before -and $script:genericCalls -eq 0) 'An invalid interface reached another interface or the generic probe.'
     $fixture.Reply="HTTP/1.1 302 Found`r`nLocation: /`r`nContent-Length: 8`r`n`r`nverified"
     Assert-Probe (-not (Test-CampusDirectInternet 'Fixture NIC' @($good))) 'A captive portal redirect was accepted.'
+    Assert-Probe (-not [CampusRecovery.InterfaceHttpProbe]::VerifySnapshot($snapshot,[uri]$url,200,'verified',1200)) 'The resident fast path accepted a captive portal redirect.'
     $fixture.Reply="HTTP/1.1 200 OK`r`nContent-Length: 14`r`n`r`nlogin required"
     Assert-Probe (-not (Test-CampusDirectInternet 'Fixture NIC' @($good))) 'A portal body with HTTP 200 was accepted.'
     $fixture.Reply="HTTP/1.1 200 OK`r`nTransfer-Encoding: chunked`r`n`r`n4`r`nveri`r`n4`r`nfied`r`n0`r`n`r`n"
