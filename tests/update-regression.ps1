@@ -43,7 +43,7 @@ function Start-ScheduledTask {
 }
 $root=Join-Path ([IO.Path]::GetTempPath()) ('campus-update-test-'+[guid]::NewGuid().ToString('N'))
 $script:CampusAuthMutexName='Local\'+[IO.Path]::GetFileName($root)
-$script:packageVersion='1.7.1'
+$script:packageVersion='1.7.2'
 $files=Get-CampusProgramFiles
 Assert ($files -notcontains 'default-account.txt') 'A release may not supply a personal default account.'
 Assert ($files -notcontains 'campus-settings.json' -and $files -contains 'tools\settings.ps1' -and $files -contains 'settings-store.ps1') 'The updater must ship the account settings UI and preserve local preferences.'

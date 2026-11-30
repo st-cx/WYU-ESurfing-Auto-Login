@@ -624,6 +624,11 @@ function Invoke-CampusRecovery([switch]$RepairProxy,[scriptblock]$BeforeLogin) {
     try {
         if (-not (Update-CampusPreferences)) { return $false }
         if (-not (Wait-AdapterUp -TimeoutSec 45)) { return $false }
+        $directNow = Test-Internet
+        if (-not $RepairProxy) {
+            if ($directNow) { $script:workingBeforeRecovery=$true; $script:pageRecovery=$null; return $true }
+            if (Test-CampusSessionUsable) { $script:workingBeforeRecovery=$true; return $false }
+        } elseif (-not $directNow) { return $false }
         if ($script:CampusPreferences.ProxyEnabled) {
             $pending = Get-PendingCampusProxyPaths | Select-Object -First 1
             if ($pending) {
@@ -895,7 +900,7 @@ if (-not $ownsMutex) {
 }
 
 # ---------- 主循环 ----------
-Log '===== 校园网看门狗启动 v1.7.1 ====='
+Log '===== 校园网看门狗启动 v1.7.2 ====='
 $script:fails = 0
 $script:nextProxyRepair = [datetime]::MinValue
 $script:verifyAfterWake = $true
@@ -911,7 +916,7 @@ try {
         exit 1
     }
     $trayReady = [CampusRecovery.StatusTray]::Start((Join-Path $Root 'status.txt'))
-    Write-CampusFile (Join-Path $Root 'ready.txt') ('1.7.1|'+$PID+'|'+$trayReady+'|'+[datetime]::UtcNow.Ticks)
+    Write-CampusFile (Join-Path $Root 'ready.txt') ('1.7.2|'+$PID+'|'+$trayReady+'|'+[datetime]::UtcNow.Ticks)
     Set-CampusStatus 'check' '正在检查校园网连接'
     $wake = $false
     while ($true) {

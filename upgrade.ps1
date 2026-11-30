@@ -5,7 +5,7 @@ $package = $PSScriptRoot
 $target = Get-InstallDir (Get-ConsoleUser)
 $auto = Get-CompanionPath $target
 $taskName = 'CampusNetWatchdog'
-$version = '1.7.1'
+$version = '1.7.2'
 $files = Get-CampusProgramFiles
 $report = [pscustomobject]@{Stage='检查更新包'; LogFile=$null; Warning=''; Rollback=''; Backup=''}
 
