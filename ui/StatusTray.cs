@@ -300,16 +300,7 @@ namespace CampusRecovery {
         static void Wake() { Interlocked.Exchange(ref pending,1); WakeEvent.Set(); }
         public static WaitHandle Signal { get { return WakeEvent; } }
         public static void NotifyChange() { WakeEvent.Set(); }
-        public static void FollowResident() {
-            // The host owns the only write end. A stopped task cannot leave an old worker behind.
-            var reader=new Thread(delegate() {
-                try { while (Console.In.ReadLine()!=null) Wake(); }
-                catch (IOException) { }
-                catch (ObjectDisposedException) { }
-                if (!Environment.HasShutdownStarted) Environment.Exit(0);
-            });
-            reader.IsBackground=true; reader.Start();
-        }
+        internal static void RequestWake() { Wake(); }
         public static bool TakeWake() { return Interlocked.Exchange(ref pending,0) != 0; }
         public static bool Wait(int ms) { return WakeEvent.WaitOne(ms); }
         public static bool IsSleepGap(DateTime before, DateTime after) { return (after-before).TotalSeconds > 12; }

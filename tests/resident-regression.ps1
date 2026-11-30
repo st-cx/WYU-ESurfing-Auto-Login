@@ -34,11 +34,11 @@ class Harness {
     & $compiler /nologo /target:winexe ('/r:'+$exe) ('/out:'+$app) $cs
     Assert ($LASTEXITCODE -eq 0) 'Harness compilation failed.'
     [IO.File]::WriteAllText((Join-Path $dir 'watchdog.ps1'),@'
-param([switch]$ResidentWorker,[switch]$Routine)
+param([switch]$ResidentWorker,[switch]$Routine,[string]$ResidentPipe,[int]$ResidentParent)
 $ErrorActionPreference='Stop'
 if (-not $ResidentWorker) {exit 2}
 [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'CampusNetMonitor.exe')))
-[CampusRecovery.StatusTray]::FollowResident()
+$channel=[CampusRecovery.WorkerChannel]::Connect($ResidentPipe,$ResidentParent)
 [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'starts.txt'),($PID.ToString()+[Environment]::NewLine))
 $command=Join-Path $PSScriptRoot 'command.txt'
 if ([IO.File]::Exists($command)) {
@@ -46,7 +46,7 @@ if ([IO.File]::Exists($command)) {
     if ($value -eq 'hold') {Start-Sleep -Seconds 90}
 }
 $plan=@{Phase='waiting';Adapter='missing-fixture-adapter';Signature='missing';Interval=1;Timeout=100;Targets=@();ProxyEnabled=$false}
-[Console]::WriteLine('CAMPUS-IDLE '+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($plan|ConvertTo-Json -Compress))))
+$channel.SendPlan(($plan|ConvertTo-Json -Compress))
 '@)
     $fixture=Start-Process -FilePath $app -WindowStyle Hidden -PassThru
     Wait-For { (Starts) -eq 1 }

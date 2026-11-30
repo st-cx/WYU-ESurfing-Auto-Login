@@ -27,7 +27,9 @@ param(
     [switch]$RecoverOnce,     # 仅执行一次自动恢复 (排障/验收用)
     [switch]$RestoreNetwork,  # 仅恢复上次认证临时修改的代理设置
     [switch]$ResidentWorker,
-    [switch]$Routine
+    [switch]$Routine,
+    [string]$ResidentPipe,
+    [int]$ResidentParent
 )
 
 $ErrorActionPreference = 'Continue'
@@ -845,8 +847,8 @@ $script:lastBounce = [datetime]::MinValue
 if ($Embedded) { return }
 
 if ($ResidentWorker) {
-    if (-not [Console]::IsInputRedirected) { exit 2 }
-    [CampusRecovery.StatusTray]::FollowResident()
+    $channel=[CampusRecovery.WorkerChannel]::Connect($ResidentPipe,$ResidentParent)
+    if (-not $channel) { exit 2 }
     Initialize-CampusDirectProbe
     $script:fails=0; $script:nextProxyRepair=[datetime]::MinValue
     [void](Update-CampusPreferences -Quiet)
@@ -877,7 +879,7 @@ if ($ResidentWorker) {
             }
             if ($signature -cne [CampusRecovery.InterfaceHttpProbe]::Snapshot($AdapterName).Signature) { continue }
             $json=ConvertTo-Json -InputObject $plan -Depth 5 -Compress
-            [Console]::WriteLine('CAMPUS-IDLE '+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
+            $channel.SendPlan($json)
             exit 0
         }
         if (Wait-MonitorDelay $delay) { $script:verifyAfterWake=$true; $script:fails=0; $script:nextProxyRepair=[datetime]::MinValue }

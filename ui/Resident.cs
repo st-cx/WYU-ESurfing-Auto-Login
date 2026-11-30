@@ -1,10 +1,15 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -13,6 +18,59 @@ using System.Runtime.Serialization.Json;
 [assembly: AssemblyVersion("1.8.0.0")]
 [assembly: AssemblyFileVersion("1.8.0.0")]
 namespace CampusRecovery {
+    public sealed class WorkerChannel {
+        [DllImport("kernel32.dll",SetLastError=true)]
+        static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe,out uint pid);
+        [DllImport("kernel32.dll",SetLastError=true)]
+        static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe,out uint pid);
+        readonly NamedPipeClientStream pipe;
+        readonly ManualResetEvent acknowledged=new ManualResetEvent(false);
+        volatile bool complete;
+        WorkerChannel(NamedPipeClientStream client) { pipe=client; }
+        internal static NamedPipeServerStream Listen(string name) {
+            var acl=new PipeSecurity();
+            acl.SetAccessRuleProtection(true,false);
+            acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid,null),PipeAccessRights.FullControl,AccessControlType.Deny));
+            using (var identity=WindowsIdentity.GetCurrent())
+                acl.AddAccessRule(new PipeAccessRule(identity.User,PipeAccessRights.FullControl,AccessControlType.Allow));
+            return new NamedPipeServerStream(name,PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous,4096,4096,acl);
+        }
+        internal static bool FromChild(NamedPipeServerStream server,int expected) {
+            uint peer;
+            return GetNamedPipeClientProcessId(server.SafePipeHandle,out peer) && peer==(uint)expected;
+        }
+        public static WorkerChannel Connect(string token,int parent) {
+            Guid id;
+            if (parent<=0 || !Guid.TryParseExact(token,"N",out id)) throw new ArgumentException("Invalid resident identity");
+            var client=new NamedPipeClientStream(".","CampusNet-"+token,PipeDirection.InOut,PipeOptions.Asynchronous);
+            try {
+                client.Connect(10000);
+                uint peer;
+                if (!GetNamedPipeServerProcessId(client.SafePipeHandle,out peer) || peer!=(uint)parent) throw new IOException("Unexpected resident identity");
+                var channel=new WorkerChannel(client);
+                var listener=new Thread(channel.WatchParent); listener.IsBackground=true; listener.Start();
+                return channel;
+            } catch { client.Dispose(); throw; }
+        }
+        void WatchParent() {
+            try {
+                using (var reader=new StreamReader(pipe,Encoding.UTF8,false,1024,true)) {
+                    string message;
+                    while ((message=reader.ReadLine())!=null) {
+                        if (message=="wake") StatusTray.RequestWake();
+                        else if (message=="received") acknowledged.Set();
+                    }
+                }
+            } catch(IOException) {} catch(ObjectDisposedException) {}
+            acknowledged.Set();
+            if (!complete && !Environment.HasShutdownStarted) Environment.Exit(0);
+        }
+        public void SendPlan(string json) {
+            complete=true;
+            using (var writer=new StreamWriter(pipe,new UTF8Encoding(false),1024,true)) writer.WriteLine(json);
+            acknowledged.WaitOne(5000);
+        }
+    }
     public sealed class CheckTarget {
         public string Url { get; set; }
         public string Body { get; set; }
@@ -120,30 +178,44 @@ namespace CampusRecovery {
         static IdlePlan RunWorker(bool routine) {
             string script=Path.Combine(Root,"watchdog.ps1");
             string ps=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),@"WindowsPowerShell\v1.0\powershell.exe");
-            var info=new ProcessStartInfo(ps,"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \""+script+"\" -ResidentWorker"+(routine?" -Routine":""));
+            string token=Guid.NewGuid().ToString("N");
+            int parent; using (var self=Process.GetCurrentProcess()) parent=self.Id;
+            var info=new ProcessStartInfo(ps,"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \""+script+"\" -ResidentWorker -ResidentPipe "+token+" -ResidentParent "+parent+(routine?" -Routine":""));
             info.WorkingDirectory=Root; info.UseShellExecute=false; info.CreateNoWindow=true;
-            info.RedirectStandardInput=true; info.RedirectStandardOutput=true;
+            using (var pipe=WorkerChannel.Listen("CampusNet-"+token))
             using (var done=new ManualResetEvent(false))
             using (var child=new Process {StartInfo=info, EnableRaisingEvents=true}) {
-                string result=null;
-                child.OutputDataReceived+=delegate(object s,DataReceivedEventArgs e) {
-                    if (e.Data!=null && e.Data.StartsWith("CAMPUS-IDLE ",StringComparison.Ordinal)) result=e.Data.Substring(12);
-                };
-                child.Exited+=delegate { done.Set(); };
-                child.Start(); child.BeginOutputReadLine();
-                while (WaitHandle.WaitAny(new WaitHandle[]{done,StatusTray.Signal})==1) {
-                    if (StatusTray.TakeWake()) {
-                        try { child.StandardInput.WriteLine("wake"); child.StandardInput.Flush(); } catch(IOException) { }
+                child.Exited+=delegate { try { done.Set(); } catch(ObjectDisposedException) {} };
+                var connection=pipe.BeginWaitForConnection(null,null);
+                child.Start();
+                try {
+                    using (var connected=connection.AsyncWaitHandle) {
+                        if (WaitHandle.WaitAny(new WaitHandle[]{connected,done},30000)!=0)
+                            throw new IOException(child.HasExited ? "Worker exited before connecting ("+child.ExitCode+")" : "Worker connection timed out");
+                        pipe.EndWaitForConnection(connection);
                     }
-                }
-                child.WaitForExit(); // also waits for the last asynchronous stdout event.
-                if (child.ExitCode!=0 || result==null) throw new InvalidDataException("worker did not return a monitoring plan");
-                IdlePlan plan;
-                using (var json=new MemoryStream(Convert.FromBase64String(result)))
-                    plan=(IdlePlan)new DataContractJsonSerializer(typeof(IdlePlan)).ReadObject(json);
-                if (plan==null || (plan.Phase!="online" && plan.Phase!="away" && plan.Phase!="waiting") ||
-                    String.IsNullOrEmpty(plan.Adapter) || plan.Targets==null) throw new InvalidDataException("invalid monitoring plan");
-                return plan;
+                    if (!WorkerChannel.FromChild(pipe,child.Id)) throw new IOException("Unexpected worker identity");
+                    using (var reader=new StreamReader(pipe,Utf8,false,1024,true))
+                    using (var writer=new StreamWriter(pipe,Utf8,1024,true)) {
+                        writer.AutoFlush=true;
+                        var response=reader.ReadLineAsync();
+                        using (var received=((IAsyncResult)response).AsyncWaitHandle) {
+                            while (WaitHandle.WaitAny(new WaitHandle[]{received,StatusTray.Signal})==1) {
+                                if (StatusTray.TakeWake()) { try { writer.WriteLine("wake"); } catch(IOException) {} }
+                            }
+                        }
+                        string result=response.Result;
+                        if (result==null) throw new InvalidDataException("worker did not return a plan");
+                        writer.WriteLine("received");
+                        if (!child.WaitForExit(10000) || child.ExitCode!=0) throw new InvalidDataException("worker did not exit normally");
+                        IdlePlan plan;
+                        using (var json=new MemoryStream(Utf8.GetBytes(result)))
+                            plan=(IdlePlan)new DataContractJsonSerializer(typeof(IdlePlan)).ReadObject(json);
+                        if (plan==null || (plan.Phase!="online" && plan.Phase!="away" && plan.Phase!="waiting") ||
+                            String.IsNullOrEmpty(plan.Adapter) || plan.Targets==null) throw new InvalidDataException("invalid monitoring plan");
+                        return plan;
+                    }
+                } finally { if (!child.HasExited) { child.Kill(); child.WaitForExit(); } }
             }
         }
         static void Run() {
@@ -159,13 +231,14 @@ namespace CampusRecovery {
                 NetworkChange.NetworkAddressChanged+=changed;
                 try {
                     IdlePlan plan=null; bool routine=false;
-                    long nextCheck=0; string fileStamp="";
+                    long nextCheck=0; string fileStamp=""; int retrySeconds=3;
                     var clock=Stopwatch.StartNew();
                     for (;;) {
                         try {
                             if (plan==null) {
                                 fileStamp=SettingsStamp();
                                 plan=RunWorker(routine); routine=plan.Phase=="online";
+                                retrySeconds=3;
                                 nextCheck=clock.ElapsedMilliseconds+1000L*Math.Max(1,plan.Interval);
                             }
                             int delay=(int)Math.Min(Int32.MaxValue,Math.Max(0,nextCheck-clock.ElapsedMilliseconds));
@@ -189,8 +262,9 @@ namespace CampusRecovery {
                                 routine=!wake && plan.Phase=="online"; plan=null;
                             }
                         } catch(Exception e) {
-                            Log("监测检查稍后重试："+e.GetType().Name);
-                            plan=null; StatusTray.Wait(3000);
+                            Log("监测检查将在 "+retrySeconds+" 秒后重试："+e.GetType().Name);
+                            plan=null; StatusTray.Wait(retrySeconds*1000);
+                            retrySeconds=Math.Min(retrySeconds*2,60);
                         }
                     }
                 } finally { NetworkChange.NetworkAddressChanged-=changed; }
