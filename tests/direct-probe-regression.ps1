@@ -42,6 +42,8 @@ public sealed class CampusBoundHttpFixture : IDisposable {
 }
 '@
 $fixture=[CampusBoundHttpFixture]::new()
+Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/CampusDnsFixture.cs')
+$resolver=[CampusDnsFixture]::new()
 try {
     $url='http://127.0.0.1:'+$fixture.Port+'/internet-check'
     $good=@{url=$url;status=200;body='verified'}
@@ -52,6 +54,7 @@ try {
     function Get-CampusProbeInterface([string]$AdapterName) {
         switch ($AdapterName) {
             'Fixture NIC' { [pscustomobject]@{InterfaceIndex=$loop;Addresses=[Net.IPAddress[]]@([Net.IPAddress]::Loopback)} }
+            'Fixture DNS' { [pscustomobject]@{InterfaceIndex=$loop;Addresses=[Net.IPAddress[]]@([Net.IPAddress]::Loopback);DnsServers=@($resolver.Endpoint)} }
             'Wrong NIC index' { [pscustomobject]@{InterfaceIndex=2147483646;Addresses=[Net.IPAddress[]]@([Net.IPAddress]::Loopback)} }
             'Other NIC address' { [pscustomobject]@{InterfaceIndex=$loop;Addresses=[Net.IPAddress[]]@([Net.IPAddress]::Parse('192.0.2.86'))} }
         }
@@ -83,4 +86,16 @@ try {
     Assert-Probe (Wait-InternetHttp -Targets @($good) -TimeoutSec 4) 'The original waiter changed behavior without an adapter.'
     Assert-Probe ($script:genericCalls -eq 2) 'The generic waiter should require its existing two successful probes.'
     Write-Output 'PASS: interface-bound IPv4 and source selection, portal/status/body rejection, and consecutive direct probes.'
-} finally { $fixture.Dispose() }
+    $nameTarget=@{url=('http://campus-check.invalid:'+$fixture.Port+'/check');status=200;body='verified'}
+    Assert-Probe (Test-CampusDirectInternet 'Fixture DNS' @($nameTarget) 1800) 'The adapter-specific DNS alias did not reach the real HTTP fixture.'
+    $before=$fixture.Requests
+    foreach ($mode in 'wrong-id','unrelated','fake','malformed') {
+        $resolver.Mode=$mode
+        Assert-Probe (-not (Test-CampusDirectInternet 'Fixture DNS' @($nameTarget) 900)) ('Unexpected DNS reply authorized connectivity: '+$mode)
+    }
+    $resolver.Mode='alias'
+    $fixture.Reply="HTTP/1.1 302 Found`r`nLocation: /login`r`nContent-Length: 0`r`n`r`n"
+    Assert-Probe (-not (Test-CampusDirectInternet 'Fixture DNS' @($nameTarget) 900)) 'A valid adapter DNS result bypassed the captive portal check.'
+    Assert-Probe ($resolver.Requests -ge 6 -and $fixture.Requests -eq $before+1) 'Invalid lookup data reached the HTTP service.'
+    Write-Output 'PASS: actual bound UDP DNS and TCP HTTP, including aliases, fake addresses, unrelated/malformed answers and portal handling.'
+} finally { $resolver.Dispose(); $fixture.Dispose() }

@@ -52,7 +52,15 @@ function Test-Internet { return $true }
 Assert-True (Invoke-CampusRecovery -RepairProxy) 'A healthy campus connection must permit a proxy-only restart.'
 Assert-True (-not $script:events.Contains('restart') -and -not $script:events.Contains('click') -and -not $script:events.Contains('bounce')) 'A broken proxy must not restart the campus client, submit authentication, or bounce Ethernet.'
 Write-Output 'PASS: a proxy-only failure leaves a healthy campus session and its network adapter up.'
+$script:events.Clear()
+Assert-True (Invoke-CampusRecovery) 'A campus connection that recovered during confirmation was missed.'
+Assert-True (-not $script:events.Contains('enter') -and -not $script:events.Contains('click')) 'The already recovered session was interrupted.'
 function Test-Internet { return $false }
+function Test-CampusSessionUsable { return $script:trafficWorks }
+$script:trafficWorks=$true; $script:events.Clear()
+Assert-True (-not (Invoke-CampusRecovery)) 'Routed traffic alone cannot certify a new campus login.'
+Assert-True (-not $script:events.Contains('enter') -and -not $script:events.Contains('restart') -and -not $script:events.Contains('bounce')) 'Working traffic was interrupted before a fresh direct check.'
+$script:trafficWorks=$false
 $script:canRestore=$false
 
 $script:events.Clear(); $script:ready = $false

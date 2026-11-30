@@ -16,6 +16,25 @@ function Test-CompleteConnection {
     return $true
 }
 
+function Test-CampusSessionUsable {
+    # A live routed response can protect a working session. Only a bound HTTP
+    # response can authorize a proxy launch or finish authentication.
+    if (-not $AdapterName) { return $false }
+    try {
+        $card = Get-CampusProbeInterface $AdapterName
+        if (-not $card) { return $false }
+        $physical = @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object Status -eq 'Up' | ForEach-Object ifIndex)
+        if ($physical -notcontains $card.InterfaceIndex) { return $false }
+        $routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop |
+            Where-Object { $physical -contains $_.InterfaceIndex } | Select-Object -ExpandProperty InterfaceIndex -Unique)
+        if ($routes.Count -ne 1 -or $routes[0] -ne $card.InterfaceIndex) { return $false }
+        $profiles = @(Get-NetConnectionProfile -InterfaceIndex $card.InterfaceIndex -ErrorAction Stop |
+            Where-Object IPv4Connectivity -eq 'Internet')
+        if (-not $profiles.Count) { return $false }
+        return (Test-InternetHttp -Targets $HttpProbeTargets -TimeoutMs $ProbeTimeoutMs)
+    } catch { return $false }
+}
+
 function Get-PendingCampusProxyPaths {
     foreach ($path in $NetworkStatePath,$AutoNetworkStatePath) {
         if ($path -and [IO.File]::Exists($path)) { $path }
@@ -85,6 +104,7 @@ function Invoke-SingleConnection([scriptblock]$BeforeLogin,[ref]$OffCampus) {
         if (-not $onCampus) { $script:pageRecovery=$null; return $false }
         if (-not (Update-CampusPreferences)) { return $false }
         $online = Test-Internet
+        if (-not $online -and (Test-CampusSessionUsable)) { return $false }
         if ($online -and -not (Restore-PendingCampusProxy)) { return $false }
         if ($online -and (-not $script:CampusPreferences.ProxyEnabled -or (Test-VergeHealth $HttpProbeTargets $ProbeTimeoutMs $Config.clash_config_path))) {
             $script:pageRecovery=$null; return $true
@@ -107,12 +127,12 @@ function Invoke-MonitorPass {
         Invoke-CommandFile
         $link = Get-PhysicalLink
         if ($link -eq 'Waiting') {
-            $script:fails = 0; $script:retryClient = $false
+            $script:fails = 0; $script:campusWasUsable = $false; $script:retryClient = $false
             Set-CampusStatus 'adapter' ('等待 '+$AdapterName+' 就绪并取得 IPv4 地址')
             return 3
         }
         if ($link -eq 'Away') {
-            $script:fails = 0; $script:pageRecovery=$null; $script:retryClient = $false; $script:outageAnnounced = $false
+            $script:fails = 0; $script:campusWasUsable = $false; $script:pageRecovery=$null; $script:retryClient = $false; $script:outageAnnounced = $false
             Set-CampusStatus 'away' '当前处于其他网络，等待接入校园网'
             return $AwayCheckIntervalSec
         }
@@ -126,28 +146,38 @@ function Invoke-MonitorPass {
             }
         }
         if ($direct -and -not $proxyFault) {
-            $script:fails = 0; $script:verifyAfterWake = $false
+            $script:fails = 0; $script:campusWasUsable = $true; $script:verifyAfterWake = $false
             $script:pageRecovery=$null; $script:retryClient = $false
             if ($script:outageAnnounced) { Send-Toast '校园网已恢复上网'; $script:outageAnnounced = $false }
             Set-CampusStatus 'online' '校园网已联网，正在监测'
             return $CheckIntervalSec
         }
+        if ($script:lastProbeWasProxy -ne [bool]$proxyFault) { $script:fails = 0 }
+        $script:lastProbeWasProxy = [bool]$proxyFault
         $script:fails++
         if ($script:fails -lt $FailThreshold) {
-            if ($proxyFault) { Set-CampusStatus 'check' '校园网可用，正在复查 Clash 代理' }
-            else { Set-CampusStatus 'check' '校园网探测失败，正在复查连接' }
+            if (-not $script:campusWasUsable) { Set-CampusStatus 'check' '正在确认当前网络状态' }
             return 3
+        }
+        if (-not $direct -and (Test-CampusSessionUsable)) {
+            $script:fails = 0; $script:campusWasUsable = $true
+            Set-CampusStatus 'online' '当前网络可以上网，正在核验校园网直连'
+            return $CheckIntervalSec
         }
         if ($proxyFault -and [datetime]::UtcNow -lt $script:nextProxyRepair) { return 10 }
         if ($proxyFault) { $script:nextProxyRepair = [datetime]::UtcNow.AddMinutes(2) }
-        if (-not $direct -and -not $script:outageAnnounced) {
-            Send-Toast '检测到校园网断网，正在自动登录'
-            $script:outageAnnounced = $true
-        }
         $script:verifyAfterWake = $true
+        $script:workingBeforeRecovery = $false
         $recovered = Invoke-CampusRecovery -RepairProxy:$proxyFault
+        if ($script:workingBeforeRecovery) {
+            $script:fails = 0; $script:campusWasUsable = $true
+            if (-not $recovered) { Set-CampusStatus 'online' '当前网络可以上网，正在核验校园网直连'; return $CheckIntervalSec }
+        } elseif (-not $direct) {
+            $script:campusWasUsable = $false
+            if (-not $recovered -and -not $script:outageAnnounced) { Send-Toast '检测到校园网断网'; $script:outageAnnounced = $true }
+        }
         if ($recovered -and -not @(Get-PendingCampusProxyPaths).Count -and (Test-CompleteConnection)) {
-            $script:fails = 0; $script:verifyAfterWake = $false
+            $script:fails = 0; $script:campusWasUsable = $true; $script:verifyAfterWake = $false
             $script:pageRecovery=$null; $script:retryClient = $false
             if ($script:outageAnnounced) { Send-Toast '校园网已恢复上网'; $script:outageAnnounced = $false }
             Set-CampusStatus 'online' '校园网已恢复，外网验证通过'
