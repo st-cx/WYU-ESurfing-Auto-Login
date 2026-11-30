@@ -59,8 +59,19 @@ function New-CampusResidentImage([string]$Package) {
     try {
         $sources=@('Resident.cs','InterfaceHttpProbe.cs','StatusTray.cs','LoginScreen.cs','LanProxy.cs') |
             ForEach-Object { Join-Path (Join-Path $Package 'ui') $_ }
-        $details=& $compiler /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 /utf8output /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Runtime.Serialization.dll ('/out:'+$output) @sources
-        if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($output)) { throw ('托盘程序编译失败。'+($details -join ' ')) }
+        # A hidden UAC/update process may have no console codepage at all. Capture the compiler directly.
+        $info=[Diagnostics.ProcessStartInfo]::new($compiler)
+        $info.Arguments='/nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 /utf8output /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Runtime.Serialization.dll /out:"'+$output+'" '+(($sources | ForEach-Object {'"'+$_+'"'}) -join ' ')
+        $info.UseShellExecute=$false; $info.CreateNoWindow=$true
+        $info.RedirectStandardOutput=$true; $info.RedirectStandardError=$true
+        $info.StandardOutputEncoding=[Text.Encoding]::UTF8; $info.StandardErrorEncoding=[Text.Encoding]::UTF8
+        $process=[Diagnostics.Process]::Start($info)
+        try {
+            $stderr=$process.StandardError.ReadToEndAsync()
+            $stdout=$process.StandardOutput.ReadToEnd()
+            $process.WaitForExit()
+            if ($process.ExitCode -ne 0 -or -not [IO.File]::Exists($output)) { throw ('托盘程序编译失败。'+$stdout+$stderr.Result) }
+        } finally { $process.Dispose() }
         return ,([IO.File]::ReadAllBytes($output))
     } finally { if ([IO.File]::Exists($output)) { [IO.File]::Delete($output) }; [IO.Directory]::Delete($directory) }
 }
