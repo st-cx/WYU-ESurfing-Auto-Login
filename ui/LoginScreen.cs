@@ -2,6 +2,7 @@
 using System.Drawing;
 using System.Collections.Generic;
 using System.Drawing.Text;
+using System.Diagnostics;
 using System.Text;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
@@ -36,6 +37,18 @@ namespace CampusRecovery {
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
         [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
+        [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+        [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint thread);
+        [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool GetUserObjectInformationW(IntPtr desktop,int index,out int value,int bytes,out int required);
+
+        public static bool? InputDesktop {
+            get {
+                int value,required;
+                var desktop=GetThreadDesktop(GetCurrentThreadId());
+                if(desktop==IntPtr.Zero || !GetUserObjectInformationW(desktop,6,out value,sizeof(int),out required))return null;
+                return value!=0;
+            }
+        }
 
         public static string LastRead { get; private set; }
         static bool PageClass(IntPtr h) {
@@ -63,6 +76,7 @@ namespace CampusRecovery {
         public static void Reveal(IntPtr h) {
             IntPtr root=GetAncestor(h,2);
             if(root==IntPtr.Zero || !IsWindowEnabled(root)) return;
+            if (InputDesktop!=true) { ShowWindowAsync(root,4); return; }
             ShowWindowAsync(root,IsIconic(root)?9:4);
             SetWindowPos(root,IntPtr.Zero,0,0,0,0,0x43);
             SetForegroundWindow(root);
@@ -314,10 +328,7 @@ namespace CampusRecovery {
             }
             LastRead=page;return true;
         }
-        static Bitmap Capture(IntPtr h,Bitmap glyph,double x,double y,out Point p) {
-            Point ignored; return Capture(h,glyph,x,y,false,true,out p,out ignored);
-        }
-        static Bitmap Capture(IntPtr h, Bitmap glyph,double x,double y,bool inspectPage,bool revealHidden,out Point p,out Point refresh) {
+        static Bitmap Capture(IntPtr h, Bitmap glyph,double x,double y,bool inspectPage,bool revealHidden,out Point p,out Point refresh,bool allowScreen=true) {
             p=Point.Empty;refresh=Point.Empty; LastRead="window";
             if(!Usable(h))return null;
             IntPtr root=GetAncestor(h,2);
@@ -329,7 +340,7 @@ namespace CampusRecovery {
             var size=new Size(r.Right,r.Bottom);
 
             Point origin=Point.Empty; bool visible=false,painted=false,blank=false;
-            if(ClientToScreen(h,ref origin)) {
+            if(allowScreen && InputDesktop==true && ClientToScreen(h,ref origin)) {
                 visible=OwnedPoint(h,origin,r.Right/2,r.Bottom*58/100);
                 if(visible) {
                     var desktop=new Bitmap(r.Right,r.Bottom); bool keep=false;
@@ -452,18 +463,30 @@ namespace CampusRecovery {
             return true;
         }
         static IntPtr changingWindow;
+        static Bitmap FormFrame(IntPtr h,Bitmap glyph,double x,double y,bool account,bool password,out Point p) {
+            Point ignored;
+            var frame=Capture(h,glyph,x,y,false,false,out p,out ignored,false);
+            if(frame!=null || InputDesktop!=true)return frame;
+            frame=Capture(h,glyph,x,y,false,true,out p,out ignored);
+            if(frame!=null && LastRead=="screen" && ((account && !FieldOwner(h,frame,p,-210)) || (password && !FieldOwner(h,frame,p,-150)))) {
+                frame.Dispose();return null;
+            }
+            return frame;
+        }
         public static bool CheckAccount(IntPtr h,Bitmap glyph,double x,double y,string user,bool requirePassword) {
             if(requirePassword && h==changingWindow)return false;
             using(var dpi=new DpiScope())return !AccountPoint(h,glyph,x,y,user,requirePassword?-1:0).IsEmpty;
         }
         static Point AccountPoint(IntPtr h,Bitmap glyph,double x,double y,string user,int passwordCount) {
-            Point p;using(var frame=Capture(h,glyph,x,y,out p)) {
-                if(frame==null || (LastRead=="screen" && (!FieldOwner(h,frame,p,-210) || (passwordCount!=0 && !FieldOwner(h,frame,p,-150)))))return Point.Empty;
+            Point p;using(var frame=FormFrame(h,glyph,x,y,true,passwordCount!=0,out p)) {
+                if(frame==null)return Point.Empty;
                 using(var norm=Normalized(frame)) {
                     Point b=new Point(p.X*533/frame.Width,p.Y*914/frame.Height);
                     if(passwordCount<0)return FormReady(norm,b,user)?p:Point.Empty;
                     if(!HasAccountNumber(norm,b,user))return Point.Empty;
-                    return passwordCount==0 || MaskCount(norm,b)==passwordCount?p:Point.Empty;
+                    if(passwordCount==0)return p;
+                    int masks=MaskCount(norm,b);
+                    return (passwordCount>24 ? masks>4 : masks==passwordCount)?p:Point.Empty;
                 }
             }
         }
@@ -473,8 +496,8 @@ namespace CampusRecovery {
         static bool ReplaceText(IntPtr h,Bitmap glyph,string value,int offset) {
             if(String.IsNullOrEmpty(value) || value.Length>160) return false;
             foreach(char c in value)if(Char.IsControl(c))return false;
-            Point p;using(var frame=Capture(h,glyph,.5,.58,out p)) {
-                if(frame==null || (LastRead=="screen" && !FieldOwner(h,frame,p,offset)))return false;
+            Point p;using(var frame=FormFrame(h,glyph,.5,.58,offset==-210,offset==-150,out p)) {
+                if(frame==null)return false;
                 // Mouse messages and text go only to the verified Tianyi window, never to the desktop focus or clipboard.
                 int px=p.X-60*frame.Width/533,py=p.Y+offset*frame.Height/914;
                 Rect dst;IntPtr ctx=SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(h));
@@ -496,17 +519,25 @@ namespace CampusRecovery {
         static bool TryFill(IntPtr h,Bitmap glyph,string user,string password) {
             if(String.IsNullOrEmpty(password))return false;
             changingWindow=h;
-            if(!ReplaceText(h,glyph,user,-210))return false;
-            Thread.Sleep(200);
-            if(AccountPoint(h,glyph,.5,.58,user,0).IsEmpty)return false;
+            if(AccountPoint(h,glyph,.5,.58,user,0).IsEmpty &&
+                (!ReplaceText(h,glyph,user,-210) || !WaitForFields(h,glyph,user,0)))return false;
             // Confirm that this is a masked field before directing the actual saved credential to it.
-            if(!ReplaceText(h,glyph,"xx",-150))return false;
-            Thread.Sleep(160);
-            if(AccountPoint(h,glyph,.5,.58,user,2).IsEmpty)return false;
+            int marker=2;
+            while(marker<=4 && (marker==password.Length || !AccountPoint(h,glyph,.5,.58,user,marker).IsEmpty)) marker++;
+            if(marker>4)return false;
+            if(!ReplaceText(h,glyph,new string('x',marker),-150))return false;
+            if(!WaitForFields(h,glyph,user,marker))return false;
             if(!ReplaceText(h,glyph,password,-150))return false;
-            Thread.Sleep(180);
-            if(AccountPoint(h,glyph,.5,.58,user,password.Length<=24?password.Length:-1).IsEmpty)return false;
+            if(!WaitForFields(h,glyph,user,password.Length))return false;
             changingWindow=IntPtr.Zero; return true;
+        }
+        static bool WaitForFields(IntPtr h,Bitmap glyph,string user,int count) {
+            var clock=Stopwatch.StartNew();
+            do {
+                Thread.Sleep(120);
+                if(!AccountPoint(h,glyph,.5,.58,user,count).IsEmpty)return true;
+            } while(clock.ElapsedMilliseconds<2500 && Usable(h));
+            return false;
         }
 
         public static bool ClickVerified(IntPtr h, Bitmap glyph, double x, double y, bool physical) {
@@ -519,7 +550,7 @@ namespace CampusRecovery {
             if(h==changingWindow)return false;
             Point p=AccountPoint(h,glyph,x,y,user,-1);
             if(p.IsEmpty || !Usable(h)) return false;
-            if(physical) {
+            if(physical && InputDesktop==true) {
                 Point origin=Point.Empty, old;
                 if(!ClientToScreen(h,ref origin) || !OwnedPoint(h,origin,p.X,p.Y) || !GetCursorPos(out old)) return false;
                 Point target=new Point(origin.X+p.X,origin.Y+p.Y);

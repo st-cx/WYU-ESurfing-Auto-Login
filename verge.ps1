@@ -6,6 +6,7 @@ function Initialize-CampusNative {
     $resident=Join-Path $script:CampusModuleDir 'CampusNetMonitor.exe'
     if ($PSVersionTable.PSEdition -eq 'Desktop' -and [IO.File]::Exists($resident)) {
         # Load bytes so an open settings or diagnostics window cannot lock the updater's executable.
+        Add-Type -AssemblyName System.Drawing -ErrorAction Stop
         [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes($resident))
         if ('CampusRecovery.StatusTray' -as [type]) { return }
     }

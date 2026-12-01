@@ -12,6 +12,7 @@ Add-Type -TypeDefinition @'
 using System;
 namespace CampusRecovery {
     public static class LoginScreen {
+        public static bool? InputDesktop=true;
         public static string Displayed="";
         public static bool FieldsReady, CanFill=true;
         public static int Clicks, Fills, LastVersion;
@@ -76,6 +77,14 @@ try{
         $version=if ($value -eq 'fixture-A'){1}else{2}
         Assert ([CampusRecovery.LoginScreen]::LastVersion -eq $version) 'An update of the same account and same password length was ignored.'
     }
+    [CampusRecovery.LoginScreen]::InputDesktop=$false
+    $before=[CampusRecovery.LoginScreen]::Fills
+    Assert ((Auth) -eq 'Submitted' -and [CampusRecovery.LoginScreen]::Fills -eq $before) 'Locked desktop did not use the exact selected and masked remembered form.'
+    Assert ((Auth) -eq 'Submitted' -and [CampusRecovery.LoginScreen]::Fills -eq $before+1) 'A failed remembered attempt repeated without applying the saved replacement.'
+    Clear-CampusRememberedAttempt
+    [CampusRecovery.LoginScreen]::Displayed=$two
+    Assert ((Auth) -eq 'Submitted' -and [CampusRecovery.LoginScreen]::Fills -eq $before+2) 'A different remembered account was submitted.'
+    [CampusRecovery.LoginScreen]::InputDesktop=$true
     [CampusRecovery.LoginScreen]::CanFill=$false
     $before=[CampusRecovery.LoginScreen]::Clicks
     Assert ((Auth) -eq 'AccountPending' -and [CampusRecovery.LoginScreen]::Clicks -eq $before) 'A failed managed fill fell back to a stale remembered entry.'

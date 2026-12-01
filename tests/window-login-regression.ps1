@@ -1,4 +1,4 @@
-param([string]$RepoRoot=(Split-Path -Parent $PSScriptRoot))
+param([string]$RepoRoot=(Split-Path -Parent $PSScriptRoot),[switch]$RequireInactiveDesktop)
 $ErrorActionPreference='Stop'
 . (Join-Path $RepoRoot 'network.ps1')
 . (Join-Path $RepoRoot 'settings-store.ps1')
@@ -35,7 +35,7 @@ function Save-WindowShot {throw 'Automatic login tried to write a screenshot.'}
 $Root=Join-Path ([IO.Path]::GetTempPath()) ('campus-window-login-'+[guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($Root)
 $NetworkStatePath=Join-Path $Root 'proxy-recovery.json';$AutoNetworkStatePath=Join-Path $Root 'other-journal.json'
-$LoginReadyTimeout=8;$AuthSettleWaitSec=4;$NicBounceCooldown=180;$script:lastBounce=Get-Date
+$LoginReadyTimeout=8;$AuthSettleWaitSec=14;$NicBounceCooldown=180;$script:lastBounce=Get-Date
 $script:LoginX=.5;$script:LoginY=.58
 $glyphFile=Join-Path $RepoRoot 'ui/login-glyph.png'
 $script:LoginGlyph=[Drawing.Bitmap]::new($glyphFile)
@@ -44,12 +44,29 @@ try{
     $secret=ConvertTo-SecureString $newValue -AsPlainText -Force
     try {Save-CampusAccount -Root $Root -Account $account -Password $secret -MakeDefault}
     finally {$secret.Dispose()}
+    $inactive=([CampusRecovery.LoginScreen]::InputDesktop -eq $false)
+    if ($RequireInactiveDesktop -and -not $inactive) { throw 'Fixture did not run on a non-input desktop.' }
     $script:form=[TianyiLoginWindow]::new($glyphFile,$account,$oldValue,$account,$newValue)
     if(-not (Invoke-SingleConnection -BeforeLogin {throw 'The old callback attempted to rewrite the form.'}) -or
-        -not $script:form.Accepted -or $script:form.Clicks -ne 1 -or $script:form.PasswordCharacters -lt $newValue.Length) {
-        throw 'The official-window fixture did not receive the selected stored credential and exactly one background login click.'
+        -not $script:form.Accepted -or $script:form.Clicks -ne (1+[int]$inactive) -or $script:form.PasswordCharacters -lt $newValue.Length) {
+        throw ('Saved replacement failed. Inactive='+$inactive+' clicks='+$script:form.Clicks+' accepted='+$script:form.Accepted+' written='+$script:form.PasswordCharacters)
     }
-    Write-Output 'PASS: an offscreen native Tianyi-form fixture receives the real DPAPI-backed form fill, password replacement, pixel verification and one background button submission.'
+    Write-Output ('PASS: saved replacement reached the offscreen official-window fixture. Non-input desktop='+$inactive+'.')
+    $script:form.Dispose(); $script:form=$null
+    $script:form=[TianyiLoginWindow]::new($glyphFile,'100002',$oldValue,$account,$newValue)
+    $script:form.RepaintDelayMs=800
+    if(-not (Invoke-SingleConnection) -or -not $script:form.Accepted -or $script:form.Clicks -ne 1) {
+        throw 'A slowly repainted account or password field prevented background login.'
+    }
+    Write-Output 'PASS: delayed painting of username, password-mask check and final credential still yields one verified background login.'
+    if ($inactive) {
+        $script:form.Dispose(); $script:form=$null
+        $script:form=[TianyiLoginWindow]::new($glyphFile,$account,$newValue,$account,$newValue)
+        if(-not (Invoke-SingleConnection) -or $script:form.Clicks -ne 1 -or $script:form.PasswordCharacters -ne 0) {
+            throw 'The verified remembered form did not log in on a non-input desktop without typing.'
+        }
+        Write-Output 'PASS: matching remembered form authenticated without desktop input or password editing.'
+    }
 } finally {
     if($script:form){$script:form.Dispose()}
     $script:LoginGlyph.Dispose()

@@ -70,15 +70,37 @@ function Update-CampusPreferences([switch]$Quiet) {
     }
 }
 
+function Clear-CampusRememberedAttempt {
+    if (-not $Root) { return }
+    $file=Join-Path $Root 'remembered-attempt.txt'
+    try { if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) } } catch [IO.IOException] {} catch [UnauthorizedAccessException] {}
+}
+
+function Try-CampusRememberedForm($Sample,[string]$Account) {
+    if ([CampusRecovery.LoginScreen]::InputDesktop -ne $false -or -not $Root) { return $false }
+    $file=Join-Path $Root 'remembered-attempt.txt'
+    if ([IO.File]::Exists($file) -or -not [CampusRecovery.LoginScreen]::CheckAccount(
+        $Sample.Window,$script:LoginGlyph,$script:LoginX,$script:LoginY,$Account,$true)) { return $false }
+    # Reserve one try across the logon task and the resident. A failed attempt always falls back to the selected credential.
+    try { [IO.File]::Open($file,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None).Dispose() }
+    catch [IO.IOException] { return $false } catch [UnauthorizedAccessException] { return $false }
+    Set-CampusStatus 'ready' '已核对天翼记住的默认账号和密码框，正在锁屏后台登录'
+    $script:usedRememberedForm=$true
+    return $true
+}
+
 function Confirm-CampusAccount($Sample) {
+    $script:usedRememberedForm=$false
     if (-not $script:CampusPreferences) { return $false }
     $id = [string]$script:CampusPreferences.DefaultAccount
     if ($id) {
         try {
             $saved = Get-CampusCredential -Root $Root -Account $id -ErrorAction Stop
             if ($null -ne $saved) {
-                if ($saved -is [pscredential] -and $saved.UserName -ceq $id -and
-                    [CampusRecovery.LoginScreen]::FillAccount($Sample.Window,$script:LoginGlyph,$id,$saved.GetNetworkCredential().Password)) { return $true }
+                if ($saved -is [pscredential] -and $saved.UserName -ceq $id) {
+                    if (Try-CampusRememberedForm $Sample $id) { return $true }
+                    if ([CampusRecovery.LoginScreen]::FillAccount($Sample.Window,$script:LoginGlyph,$id,$saved.GetNetworkCredential().Password)) { return $true }
+                }
                 Set-CampusStatus 'account' '正在等待天翼显示可填写的账号和密码框'
                 return $false
             }
@@ -104,6 +126,7 @@ function Invoke-SingleConnection([scriptblock]$BeforeLogin,[ref]$OffCampus) {
         if (-not $onCampus) { $script:pageRecovery=$null; return $false }
         if (-not (Update-CampusPreferences)) { return $false }
         $online = Test-Internet
+        if ($online) { Clear-CampusRememberedAttempt }
         if (-not $online -and (Test-CampusSessionUsable)) { return $false }
         if ($online -and -not (Restore-PendingCampusProxy)) { return $false }
         if ($online -and (-not $script:CampusPreferences.ProxyEnabled -or (Test-VergeHealth $HttpProbeTargets $ProbeTimeoutMs $Config.clash_config_path))) {
@@ -113,7 +136,7 @@ function Invoke-SingleConnection([scriptblock]$BeforeLogin,[ref]$OffCampus) {
         if (-not (Invoke-CampusRecovery -RepairProxy:$online)) { return $false }
         if (@(Get-PendingCampusProxyPaths).Count) { return $false }
         $ok = Test-CompleteConnection
-        if ($ok) { Set-CampusStatus 'online' '校园网已联网，外网验证通过' }
+        if ($ok) { Clear-CampusRememberedAttempt; Set-CampusStatus 'online' '校园网已联网，外网验证通过' }
         return $ok
     } finally { Release-AuthenticationLock $lock }
 }
@@ -140,6 +163,7 @@ function Invoke-MonitorPass {
             return $AwayCheckIntervalSec
         }
         $direct = Test-Internet
+        if ($direct) { Clear-CampusRememberedAttempt }
         if ($direct -and -not (Restore-PendingCampusProxy)) { return 5 }
         $proxyFault = $false
         if ($direct -and $script:CampusPreferences.ProxyEnabled) {
@@ -181,6 +205,7 @@ function Invoke-MonitorPass {
             if (-not $recovered -and -not $script:outageAnnounced) { Send-Toast '检测到校园网断网'; $script:outageAnnounced = $true }
         }
         if ($recovered -and -not @(Get-PendingCampusProxyPaths).Count -and (Test-CompleteConnection)) {
+            Clear-CampusRememberedAttempt
             $script:fails = 0; $script:campusWasUsable = $true; $script:verifyAfterWake = $false
             $script:pageRecovery=$null; $script:retryClient = $false
             if ($script:outageAnnounced) { Send-Toast '校园网已恢复上网'; $script:outageAnnounced = $false }

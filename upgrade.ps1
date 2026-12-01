@@ -5,7 +5,7 @@ $package = $PSScriptRoot
 $target = Get-InstallDir (Get-ConsoleUser)
 $auto = Get-CompanionPath $target
 $taskName = 'CampusNetWatchdog'
-$version = '1.8.0'
+$version = '1.8.1'
 $files = Get-CampusProgramFiles
 $report = [pscustomobject]@{Stage='检查更新包'; LogFile=$null; Warning=''; Rollback=''; Backup=''}
 
@@ -29,7 +29,7 @@ function Wait-InstalledWatchdog($Task,[string]$Target,[string]$Version,[long]$La
     $file = Join-Path $Target 'ready.txt'
     $until = [datetime]::UtcNow.AddSeconds(50)
     $retried = $false
-    $pattern = '^'+[regex]::Escape($Version)+'\|(\d+)\|True\|(\d+)$'
+    $pattern = '^'+[regex]::Escape($Version)+'\|(\d+)\|(?:True|False)\|(\d+)$'
     do {
         Start-Sleep -Milliseconds 450
         $current = Get-ScheduledTask -TaskName $Task.TaskName -TaskPath $Task.TaskPath -ErrorAction Stop
@@ -46,7 +46,7 @@ function Wait-InstalledWatchdog($Task,[string]$Target,[string]$Version,[long]$La
         }
     } while ([datetime]::UtcNow -lt $until)
     $info = Get-ScheduledTaskInfo -TaskName $Task.TaskName -TaskPath $Task.TaskPath -ErrorAction SilentlyContinue
-    throw ('未收到新版进程和托盘的就绪回执。计划任务状态 '+$current.State+'，运行结果 '+$info.LastTaskResult+'。')
+    throw ('未收到新版联网进程的就绪回执。计划任务状态 '+$current.State+'，运行结果 '+$info.LastTaskResult+'。')
 }
 function Invoke-CampusUpdate($Task,[string]$Package,[string]$Target,[string]$Auto,[string[]]$Files,[string]$Version,$Report) {
     $watch = Join-Path $Target 'watchdog.ps1'

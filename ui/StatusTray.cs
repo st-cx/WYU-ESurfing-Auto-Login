@@ -306,19 +306,47 @@ namespace CampusRecovery {
         public static bool IsSleepGap(DateTime before, DateTime after) { return (after-before).TotalSeconds > 12; }
 
         public static bool Start(string path) {
-            if (ui != null) return TrayReady.WaitOne(0);
+            StartAsync(delegate(Action ready) { Show(path,ready); },null,null);
+            return TrayReady.WaitOne(5000);
+        }
+
+        internal static void Show(string path,Action ready) {
+            using (new LoginScreen.DpiScope())
+            using (var tray = new TrayContext(path)) { ready(); Application.Run(tray); }
+        }
+        internal static void StartAsync(Action<Action> show, Action<bool> displayChanged, Action<Exception> reportError) {
+            if (ui != null) return;
             ui = new Thread(delegate() {
                 PowerModeChangedEventHandler power = delegate(object s,PowerModeChangedEventArgs e) { if (e.Mode == PowerModes.Resume) Wake(); };
                 SessionSwitchEventHandler session = delegate(object s,SessionSwitchEventArgs e) { if (e.Reason == SessionSwitchReason.SessionUnlock) Wake(); };
-                try {
-                    try { SystemEvents.PowerModeChanged += power; SystemEvents.SessionSwitch += session; } catch (InvalidOperationException) {}
-                    using (new LoginScreen.DpiScope())
-                    using (var tray = new TrayContext(path)) { TrayReady.Set(); Application.Run(tray); }
-                } catch (Exception e) { Trace.WriteLine(e); }
-                finally { SystemEvents.PowerModeChanged -= power; SystemEvents.SessionSwitch -= session; }
+                bool subscribedPower=false,subscribedSession=false;
+                int delay=2;
+                for (;;) {
+                    bool visible=false;
+                    try {
+                        try {
+                            if (!subscribedPower) { SystemEvents.PowerModeChanged+=power; subscribedPower=true; }
+                            if (!subscribedSession) { SystemEvents.SessionSwitch+=session; subscribedSession=true; }
+                        } catch (InvalidOperationException) {}
+                        show(delegate {
+                            visible=true; delay=2; TrayReady.Set();
+                            if (displayChanged!=null) displayChanged(true);
+                        });
+                    } catch (Exception error) {
+                        Trace.WriteLine(error);
+                        if (delay==2 && reportError!=null) reportError(error);
+                    } finally {
+                        if (visible) {
+                            TrayReady.Reset();
+                            if (displayChanged!=null) displayChanged(false);
+                        }
+                    }
+                    if (Environment.HasShutdownStarted) return;
+                    Thread.Sleep(delay*1000);
+                    delay=Math.Min(delay*2,30);
+                }
             });
             ui.Name = "Campus network status"; ui.SetApartmentState(ApartmentState.STA); ui.IsBackground = true; ui.Start();
-            return TrayReady.WaitOne(5000);
         }
 
         internal static TrayTone Describe(string phase, out string title) {
@@ -415,7 +443,8 @@ namespace CampusRecovery {
             }
             void UpdateIcon() {
                 string title; var tone = Describe(phase,out title);
-                var next = TrayArt.IconFor(tone,TrayArt.Dpi(Screen.PrimaryScreen.WorkingArea));
+                var primary=Screen.PrimaryScreen;
+                var next = TrayArt.IconFor(tone,primary==null ? 96 : TrayArt.Dpi(primary.WorkingArea));
                 var old = image; image = next; icon.Icon = next; if (old != null) old.Dispose();
                 icon.Text = "校园网 · " + title;
             }
