@@ -44,10 +44,14 @@ public sealed class TianyiLoginWindow : IDisposable {
     public bool Accepted {get{return accepted;}}
     public int Clicks {get{return Interlocked.CompareExchange(ref clicks,0,0);}}
     public int PasswordCharacters {get{return Interlocked.CompareExchange(ref writtenPasswords,0,0);}}
+    public int RepaintDelayMs {get;set;}
+    string drawnUser,drawnPassword;
+    long paintAfter;
 
     public TianyiLoginWindow(string template,string oldUser,string oldPassword,string expectedUser,string expectedPassword) {
         glyphPath=template;this.expectedUser=expectedUser;this.expectedPassword=expectedPassword;
         username=new StringBuilder(oldUser);password=new StringBuilder(oldPassword);
+        drawnUser=oldUser; drawnPassword=oldPassword;
         thread=new Thread(Run);thread.IsBackground=true;thread.Start();
         if(!ready.WaitOne(5000))throw new TimeoutException("The test window did not start.");
         if(error!=null)throw new InvalidOperationException("The test window could not start.",error);
@@ -80,11 +84,12 @@ public sealed class TianyiLoginWindow : IDisposable {
         }
     }
     void Paint(IntPtr dc) {
+        if (DateTime.UtcNow.Ticks>=paintAfter) { drawnUser=username.ToString(); drawnPassword=password.ToString(); }
         using(var g=Graphics.FromHdc(dc)) {
             g.Clear(Color.White);g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
             g.DrawImageUnscaled(glyph,240,520);
-            for(int i=0;i<username.Length;i++) g.DrawString(username[i].ToString(),font,Brushes.Black,106+19*i,303,StringFormat.GenericTypographic);
-            for(int i=0;i<password.Length;i++) g.FillEllipse(Brushes.Black,106+12*i,377,8,8);
+            for(int i=0;i<drawnUser.Length;i++) g.DrawString(drawnUser[i].ToString(),font,Brushes.Black,106+19*i,303,StringFormat.GenericTypographic);
+            for(int i=0;i<drawnPassword.Length;i++) g.FillEllipse(Brushes.Black,106+12*i,377,8,8);
         }
     }
     IntPtr Proc(IntPtr h,uint msg,IntPtr w,IntPtr l) {
@@ -104,6 +109,7 @@ public sealed class TianyiLoginWindow : IDisposable {
             return IntPtr.Zero;
         }
         if(msg==0x102 && focused!=null){
+            paintAfter=DateTime.UtcNow.AddMilliseconds(RepaintDelayMs).Ticks;
             char c=(char)w.ToInt32();
             if(c=='\b'){if(focused.Length>0)focused.Length--;}
             else if(!Char.IsControl(c)){

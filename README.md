@@ -6,9 +6,9 @@
 
 | 使用场景 | 文件 |
 |---|---|
-| 首次安装，或修复已删除的计划任务 | [完整安装包 ZIP](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/download/v1.8.0/WYU-ESurfing-Auto-Login-v1.8.0.zip) |
-| 已有安装，需要单文件离线升级 | [更新 EXE](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/download/v1.8.0/CampusNet-Update-1.8.0.exe) |
-| 使用命令行升级或预检 | [更新 CMD](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/download/v1.8.0/CampusNet-Update-1.8.0.cmd) |
+| 首次安装，或修复已删除的计划任务 | [完整安装包 ZIP](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/download/v1.8.1/WYU-ESurfing-Auto-Login-v1.8.1.zip) |
+| 已有安装，需要单文件离线升级 | [更新 EXE](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/download/v1.8.1/CampusNet-Update-1.8.1.exe) |
+| 使用命令行升级或预检 | [更新 CMD](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/download/v1.8.1/CampusNet-Update-1.8.1.cmd) |
 
 1. 使用 Windows 10 或 11，在校园网环境接好网线，安装学校使用的广东电信**天翼校园客户端**。
 2. 完整解压 ZIP，双击 **一键安装.bat**，按 Windows 提示授予安装权限。如果有多个在用的物理网卡，选择接入校园网的那个。
@@ -53,7 +53,7 @@
 ## 升级与排障
 
 - 从旧版升级时保留网卡、校准和已有的本机账号。启动时直接使用默认账号，省去十秒账号倒计时。新版安装和更新不向其他校园网脚本添加代码。
-- 更新 CMD 优先校验同目录 EXE 或本机缓存。仅下载 CMD 且本机还没有更新器时，它会从本版本的 GitHub Release 取得 EXE 并核对 SHA-256。可运行 `.\CampusNet-Update-1.8.0.cmd --check` 做预检。[发布说明及校验文件](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/tag/v1.8.0)
+- 更新 CMD 优先校验同目录 EXE 或本机缓存。仅下载 CMD 且本机还没有更新器时，它会从本版本的 GitHub Release 取得 EXE 并核对 SHA-256。可运行 `.\CampusNet-Update-1.8.1.cmd --check` 做预检。[发布说明及校验文件](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/tag/v1.8.1)
 - 天翼改版后若无法识别登录按钮，可从完整包运行 **校准按钮坐标.bat**。它会引导一次实际断开和手动登录。
 - 配置和日志在 `%LOCALAPPDATA%\CampusNetWatchdog\`。本机账号和代理开关由设置窗口管理。网络参数示例见 [config.example.json](config.example.json)。
 - 高级诊断保留 `watchdog.ps1 -Check`、`-RecoverOnce`、`-RestoreNetwork` 及原有 `command.txt` 命令。`-Check` 只读检查，`-RecoverOnce` 执行一次恢复，`-RestoreNetwork` 可还原已有的代理保护记录。需要截图时可主动使用 `shot`。
@@ -66,6 +66,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-all.ps1
 pwsh -NoProfile -File tests\run-all.ps1
 ```
 
-计划任务在使用者登录 Windows 后运行。锁屏时能否完成认证取决于天翼是否能提供可识别的登录画面。其他运营商客户端、其他学校及 macOS/Linux 不在本工具的验证范围内。
+Windows 建立用户会话后，程序就开始检查网络。电脑仍处于锁屏、桌面或托盘还在加载时，也能通过天翼自己的窗口在后台认证，托盘稍后自动显示。已选账号与天翼记住的账号相符、密码框已填好时，锁屏期间会先试一次已有表单。仍需认证时使用工具保存的密码；每次提交都要先确认账号一致，再验证校园网直连。
+
+如果开机后 Windows 尚未建立用户会话，本工具会在该用户登录时启动。天翼必须能绘制可识别的登录表单。启动及验证结果可在校园网工具的日志中查看。
 
 [更新记录](CHANGELOG.md) · [MIT 许可证](LICENSE)

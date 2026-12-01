@@ -519,6 +519,7 @@ function Wait-AuthSettle {
     $now=(Get-Date).ToUniversalTime()
     $end = $now.AddSeconds($AuthSettleWaitSec)
     $retryAt = $now.AddSeconds(25); $checkPageAt=$now.AddSeconds(3)
+    if ($script:usedRememberedForm) { $retryAt=$now.AddSeconds(4); $checkPageAt=$now }
     $previous = $null
     while (($now=(Get-Date).ToUniversalTime()) -lt $end) {
         if ($script:RecoveryDeadline -and (Get-Date) -ge $script:RecoveryDeadline) { return $false }
@@ -675,6 +676,7 @@ function Invoke-CampusRecovery([switch]$RepairProxy,[scriptblock]$BeforeLogin) {
             }
             if ($script:accountPending) { return $false }
             if ($script:settlePage -in @('LinkChanged','ClientConnected')) { $script:pageRecovery=$null; return $false }
+            if ($script:usedRememberedForm -and $script:settlePage -ne 'RecoveryPage') { return $false }
         }
         return $false
     } catch {
@@ -860,6 +862,9 @@ if ($ResidentWorker) {
         $signature=[CampusRecovery.InterfaceHttpProbe]::Snapshot($AdapterName).Signature
         $delay=Invoke-MonitorPass
         if ($script:idlePhase) {
+            if ($script:idlePhase -eq 'online' -and -not $Routine -and [CampusRecovery.LoginScreen]::InputDesktop -eq $false) {
+                Log '本次校园网直连验证通过，用户桌面仍未接收输入'
+            }
             $plan=[ordered]@{Phase=$script:idlePhase; Adapter=$AdapterName; Signature=$signature
                 Interval=[int]$delay; Timeout=$ProbeTimeoutMs; Targets=@($HttpProbeTargets | ForEach-Object {
                     @{Url=[string]$_.url; Status=[int]$_.status; Body=[string]$_.body}
@@ -945,7 +950,7 @@ if (-not $ownsMutex) {
 }
 
 # ---------- 主循环 ----------
-Log '===== 校园网看门狗启动 v1.8.0 ====='
+Log '===== 校园网看门狗启动 v1.8.1 ====='
 $script:fails = 0
 $script:nextProxyRepair = [datetime]::MinValue
 $script:verifyAfterWake = $true
@@ -961,7 +966,7 @@ try {
         exit 1
     }
     $trayReady = [CampusRecovery.StatusTray]::Start((Join-Path $Root 'status.txt'))
-    Write-CampusFile (Join-Path $Root 'ready.txt') ('1.8.0|'+$PID+'|'+$trayReady+'|'+[datetime]::UtcNow.Ticks)
+    Write-CampusFile (Join-Path $Root 'ready.txt') ('1.8.1|'+$PID+'|'+$trayReady+'|'+[datetime]::UtcNow.Ticks)
     Set-CampusStatus 'check' '正在检查校园网连接'
     $wake = $false
     while ($true) {

@@ -13,10 +13,11 @@ using Microsoft.Win32.SafeHandles;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Runtime.Serialization.Json;
 
-[assembly: AssemblyVersion("1.8.0.0")]
-[assembly: AssemblyFileVersion("1.8.0.0")]
+[assembly: AssemblyVersion("1.8.1.0")]
+[assembly: AssemblyFileVersion("1.8.1.0")]
 namespace CampusRecovery {
     public sealed class WorkerChannel {
         [DllImport("kernel32.dll",SetLastError=true)]
@@ -183,16 +184,20 @@ namespace CampusRecovery {
             var info=new ProcessStartInfo(ps,"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \""+script+"\" -ResidentWorker -ResidentPipe "+token+" -ResidentParent "+parent+(routine?" -Routine":""));
             info.WorkingDirectory=Root; info.UseShellExecute=false; info.CreateNoWindow=true;
             using (var pipe=WorkerChannel.Listen("CampusNet-"+token))
-            using (var done=new ManualResetEvent(false))
             using (var child=new Process {StartInfo=info, EnableRaisingEvents=true}) {
-                child.Exited+=delegate { try { done.Set(); } catch(ObjectDisposedException) {} };
-                var connection=pipe.BeginWaitForConnection(null,null);
+                var workerExited = new TaskCompletionSource<bool>();
+                child.Exited += delegate { workerExited.TrySetResult(true); };
                 child.Start();
                 try {
-                    using (var connected=connection.AsyncWaitHandle) {
-                        if (WaitHandle.WaitAny(new WaitHandle[]{connected,done},30000)!=0)
-                            throw new IOException(child.HasExited ? "Worker exited before connecting ("+child.ExitCode+")" : "Worker connection timed out");
-                        pipe.EndWaitForConnection(connection);
+                    using (var cancelConnection = new CancellationTokenSource(30000)) {
+                        var connection = pipe.WaitForConnectionAsync(cancelConnection.Token);
+                        if (Task.WhenAny(connection, workerExited.Task).GetAwaiter().GetResult() == workerExited.Task)
+                            cancelConnection.Cancel();
+                        try { connection.GetAwaiter().GetResult(); }
+                        catch (OperationCanceledException error) {
+                            string reason = child.HasExited ? "Worker exited before connecting (" + child.ExitCode + ")" : "Worker connection timed out";
+                            throw new IOException(reason, error);
+                        }
                     }
                     if (!WorkerChannel.FromChild(pipe,child.Id)) throw new IOException("Unexpected worker identity");
                     using (var reader=new StreamReader(pipe,Utf8,false,1024,true))
@@ -270,15 +275,27 @@ namespace CampusRecovery {
                 } finally { NetworkChange.NetworkAddressChanged-=changed; }
             }
         }
+        static void RunSession(Action<Action> showTray) {
+            // Start monitoring when the session exists. Explorer can finish loading after authentication.
+            int pid; using (var self=Process.GetCurrentProcess()) pid=self.Id;
+            Action<bool> receipt=delegate(bool shown) {
+                try { Commit("ready.txt","1.8.1|"+pid+"|"+shown+"|"+DateTime.UtcNow.Ticks); }
+                catch(Exception error) { Log("联网进程暂时无法写入就绪回执："+error.GetType().Name); }
+            };
+            receipt(false);
+            StatusTray.StartAsync(showTray,receipt,delegate(Exception error) {
+                Log("托盘尚未就绪，联网监测继续，稍后重新显示："+error.GetType().Name);
+            });
+            Run();
+        }
         [STAThread]
         static int Main() {
             using (var single=new Mutex(false,@"Global\CampusNetWatchdogMutex")) {
                 try { try { if (!single.WaitOne(0)) return 0; } catch(AbandonedMutexException) { }
-                    Log("===== 校园网看门狗启动 v1.8.0 =====");
+                    Log("===== 校园网看门狗启动 v1.8.1 =====");
                     Commit("status.txt","check"+Environment.NewLine+"正在检查校园网连接");
-                    if (!StatusTray.Start(Path.Combine(Root,"status.txt"))) return 1;
-                    using (var self=Process.GetCurrentProcess()) Commit("ready.txt","1.8.0|"+self.Id+"|True|"+DateTime.UtcNow.Ticks);
-                    Run(); return 0;
+                    RunSession(delegate(Action ready) { StatusTray.Show(Path.Combine(Root,"status.txt"),ready); });
+                    return 0;
                 } catch(Exception error) { Log("托盘监测启动异常："+error.GetType().Name); return 1; }
             }
         }
