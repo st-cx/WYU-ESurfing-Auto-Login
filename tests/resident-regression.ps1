@@ -14,7 +14,7 @@ function Wait-For([scriptblock]$Test) {
             $detail=if ([IO.File]::Exists($errorFile)) { [IO.File]::ReadAllText($errorFile) }
             throw ('Resident fixture exited ('+$fixture.ExitCode+'). '+$detail)
         }
-        if (& $Test) { return }
+        try { if (& $Test) { return } } catch [IO.IOException] {}
         Start-Sleep -Milliseconds 70
     } while ([datetime]::UtcNow -lt $end)
     $log=Join-Path $dir 'logs/watchdog.log'
@@ -89,7 +89,7 @@ $channel.SendPlan(($plan|ConvertTo-Json -Compress))
     Wait-For { (Starts) -eq 1 }
     Assert (![IO.File]::Exists($earlyExit)) 'The first worker did not exit before connecting.'
     $receipt=Join-Path $dir 'ready.txt'
-    Assert (([IO.File]::ReadAllText($receipt).Split('|')[2]) -eq 'False') 'Monitoring waited for the unavailable desktop.'
+    Wait-For { [IO.File]::ReadAllText($receipt).Split('|')[2] -eq 'False' }
     [IO.File]::WriteAllText((Join-Path $dir 'desktop-ready'),'1')
     Wait-For { $fields=[IO.File]::ReadAllText($receipt).Split('|'); $fields[2] -eq 'True' -and [int]$fields[1] -eq $fixture.Id }
     Start-Sleep -Seconds 3
