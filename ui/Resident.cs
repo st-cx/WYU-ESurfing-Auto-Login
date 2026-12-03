@@ -4,20 +4,18 @@ using System.IO;
 using System.IO.Pipes;
 using System.Net;
 using System.Net.NetworkInformation;
-using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Runtime.Serialization.Json;
 
-[assembly: AssemblyVersion("1.8.1.0")]
-[assembly: AssemblyFileVersion("1.8.1.0")]
+[assembly: AssemblyVersion("1.9.0.0")]
+[assembly: AssemblyFileVersion("1.9.0.0")]
 namespace CampusRecovery {
     public sealed class WorkerChannel {
         [DllImport("kernel32.dll",SetLastError=true)]
@@ -92,6 +90,7 @@ namespace CampusRecovery {
         public bool Proxy { get; set; }
         public bool Pac { get; set; }
         public bool Tun { get; set; }
+        public bool TunObserved { get; set; }
         public int Port { get; set; }
 
         bool MatchesResponse(InterfaceSnapshot card, IWebProxy proxy) {
@@ -109,28 +108,25 @@ namespace CampusRecovery {
                 try { using (var p=Process.GetProcessById(GuiPid)) return !p.HasExited && p.ProcessName.Equals("clash-verge",StringComparison.OrdinalIgnoreCase); }
                 catch (ArgumentException) { return false; }
             }
-            var list=Process.GetProcessesByName("clash-verge");
-            try {
-                foreach (var p in list) if (p.SessionId==Resident.Session &&
-                    String.Equals(p.MainModule.FileName,VergeExe,StringComparison.OrdinalIgnoreCase)) return false;
-                return true;
-            } finally { foreach (var p in list) p.Dispose(); }
+            return true;
         }
         internal bool Healthy(InterfaceSnapshot card) {
             if (!String.Equals(Signature,card.Signature,StringComparison.Ordinal)) return false;
-            if (Phase!="online") return true;
+            if (Phase!="online" && Phase!="proxy-wait") return true;
             if (!MatchesResponse(card,null)) return false;
+            if (Phase=="proxy-wait") return true;
             if (!ProxyEnabled || String.IsNullOrEmpty(VergeExe) || (!Proxy && !Tun)) return true;
             if (!GuiUnchanged()) return false;
-            if (GuiPid==0) return true; // A routine check respects a manually closed GUI.
-            if (Tun && !card.Tun) return false;
             if (!Proxy) {
-                using (var tcp=new TcpClient()) return tcp.ConnectAsync(IPAddress.Loopback,Port).Wait(750) && tcp.Connected;
+                if (TunObserved && !card.Tun) return false;
+                foreach (var target in Targets)
+                    if (InterfaceHttpProbe.VerifyRouted(new Uri(target.Url),target.Status,target.Body,Timeout,null)) return true;
+                return false;
             }
             var lan=LanProxy.Read();
-            if ((lan.Flags & (Pac ? 4 : 2))==0 || (!Pac && !Regex.IsMatch(lan.Server??"",
-                @"(?:^|=)(?:127\.0\.0\.1|localhost|\[::1\]):"+Port+@"(?:;|$)",RegexOptions.IgnoreCase))) return false;
-            return MatchesResponse(card,new WebProxy("http://127.0.0.1:"+Port));
+            if ((lan.Flags & (Pac ? 4 : 2))==0) return false;
+            int port=Pac ? Port : LanProxy.HttpPort(lan.Server);
+            return port>0 && MatchesResponse(card,new WebProxy("http://127.0.0.1:"+port));
         }
     }
 
@@ -157,6 +153,7 @@ namespace CampusRecovery {
             finally { if(File.Exists(tmp)) File.Delete(tmp); }
         }
         static void Changed(string name) {
+            if (name==MonitorControl.FileName) { StatusTray.RequestWake(); return; }
             foreach (string file in SettingsFiles) if (String.Equals(name,file,StringComparison.OrdinalIgnoreCase)) {
                 StatusTray.NotifyChange(); return;
             }
@@ -216,7 +213,7 @@ namespace CampusRecovery {
                         IdlePlan plan;
                         using (var json=new MemoryStream(Utf8.GetBytes(result)))
                             plan=(IdlePlan)new DataContractJsonSerializer(typeof(IdlePlan)).ReadObject(json);
-                        if (plan==null || (plan.Phase!="online" && plan.Phase!="away" && plan.Phase!="waiting") ||
+                        if (plan==null || (plan.Phase!="online" && plan.Phase!="away" && plan.Phase!="waiting" && plan.Phase!="paused" && plan.Phase!="proxy-wait") ||
                             String.IsNullOrEmpty(plan.Adapter) || plan.Targets==null) throw new InvalidDataException("invalid monitoring plan");
                         return plan;
                     }
@@ -236,26 +233,44 @@ namespace CampusRecovery {
                 NetworkChange.NetworkAddressChanged+=changed;
                 try {
                     IdlePlan plan=null; bool routine=false;
-                    long nextCheck=0; string fileStamp=""; int retrySeconds=3;
+                    long nextCheck=0, nextProxyReview=0; string fileStamp=""; int retrySeconds=3;
+                    bool pauseAcknowledged=false;
                     var clock=Stopwatch.StartNew();
                     for (;;) {
                         try {
+                            if (MonitorControl.IsPaused(Root) && !File.Exists(Path.Combine(Root,"adapter-recovery.txt"))) {
+                                plan=null; routine=false;
+                                if (!pauseAcknowledged) {
+                                    if (!MonitorControl.AuthenticationIdle()) { StatusTray.Wait(300); continue; }
+                                    Commit("status.txt","paused"+Environment.NewLine+MonitorControl.Instructions);
+                                    Log("已暂停监测，等待手动恢复"); pauseAcknowledged=true;
+                                }
+                                StatusTray.Wait(60000); continue;
+                            }
+                            if (pauseAcknowledged) {
+                                pauseAcknowledged=false; StatusTray.TakeWake(); Log("已恢复监测");
+                            }
                             if (plan==null) {
                                 fileStamp=SettingsStamp();
                                 plan=RunWorker(routine); routine=plan.Phase=="online";
                                 retrySeconds=3;
                                 nextCheck=clock.ElapsedMilliseconds+1000L*Math.Max(1,plan.Interval);
+                                nextProxyReview=clock.ElapsedMilliseconds+60000;
                             }
-                            int delay=(int)Math.Min(Int32.MaxValue,Math.Max(0,nextCheck-clock.ElapsedMilliseconds));
+                            if (plan.Phase=="paused" || MonitorControl.IsPaused(Root)) { plan=null; continue; }
+                            bool verifyCore=plan.Phase=="proxy-wait" || (plan.Tun && !plan.Proxy && !plan.TunObserved);
+                            long deadline=verifyCore?Math.Min(nextCheck,nextProxyReview):nextCheck;
+                            int delay=(int)Math.Min(Int32.MaxValue,Math.Max(0,deadline-clock.ElapsedMilliseconds));
                             var before=DateTime.UtcNow;
                             if (fileStamp==SettingsStamp() && !HasWork(plan)) StatusTray.Wait(delay);
                             bool wake=StatusTray.TakeWake() || (DateTime.UtcNow-before).TotalMilliseconds>delay+12000.0;
                             bool edited=fileStamp!=SettingsStamp();
                             bool review=wake || Interlocked.Exchange(ref lostEvents,0)!=0 || edited ||
+                                (verifyCore && clock.ElapsedMilliseconds>=nextProxyReview) ||
                                 (plan.ProxyEnabled && plan.VergeStamp!=FileStamp(VergeSettings)) || HasWork(plan);
                             if (!review) {
                                 var card=InterfaceHttpProbe.Snapshot(plan.Adapter);
-                                review=card.Signature!=plan.Signature || (plan.GuiPid>0 && plan.Tun && !card.Tun);
+                                review=card.Signature!=plan.Signature;
                                 // Unrelated virtual-interface notifications do not multiply HTTP probes or postpone their deadline.
                                 if (!review && clock.ElapsedMilliseconds>=nextCheck) {
                                     review=!plan.Healthy(card);
@@ -279,7 +294,7 @@ namespace CampusRecovery {
             // Start monitoring when the session exists. Explorer can finish loading after authentication.
             int pid; using (var self=Process.GetCurrentProcess()) pid=self.Id;
             Action<bool> receipt=delegate(bool shown) {
-                try { Commit("ready.txt","1.8.1|"+pid+"|"+shown+"|"+DateTime.UtcNow.Ticks); }
+                try { Commit("ready.txt","1.9.0|"+pid+"|"+shown+"|"+DateTime.UtcNow.Ticks); }
                 catch(Exception error) { Log("联网进程暂时无法写入就绪回执："+error.GetType().Name); }
             };
             receipt(false);
@@ -292,7 +307,7 @@ namespace CampusRecovery {
         static int Main() {
             using (var single=new Mutex(false,@"Global\CampusNetWatchdogMutex")) {
                 try { try { if (!single.WaitOne(0)) return 0; } catch(AbandonedMutexException) { }
-                    Log("===== 校园网看门狗启动 v1.8.1 =====");
+                    Log("===== 校园网看门狗启动 v1.9.0 =====");
                     Commit("status.txt","check"+Environment.NewLine+"正在检查校园网连接");
                     RunSession(delegate(Action ready) { StatusTray.Show(Path.Combine(Root,"status.txt"),ready); });
                     return 0;

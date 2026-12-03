@@ -1,4 +1,5 @@
 ﻿# Functions run inside the watchdog process, or inside the existing logon task for a single connection.
+if (-not (Test-Path Function:Test-CampusMonitoringPaused)) { . (Join-Path $PSScriptRoot 'verge.ps1') }
 function Wait-MonitorDelay([int]$Seconds) {
     $end = [datetime]::UtcNow.AddSeconds($Seconds)
     do {
@@ -56,7 +57,7 @@ function Update-CampusPreferences([switch]$Quiet) {
             throw 'Invalid settings.'
         }
         if (-not $script:CampusPreferences -or $script:CampusPreferences.ProxyEnabled -ne $prefs.ProxyEnabled) {
-            $script:verifyAfterWake = $true; $script:nextProxyRepair = [datetime]::MinValue
+            $script:fails = 0
         }
         if ($script:CampusPreferences -and $script:CampusPreferences.DefaultAccount -cne $prefs.DefaultAccount) {
             $script:retryClient = $false; $script:accountPending = $false
@@ -90,6 +91,7 @@ function Try-CampusRememberedForm($Sample,[string]$Account) {
 }
 
 function Confirm-CampusAccount($Sample) {
+    if (Test-CampusMonitoringPaused) { return $false }
     $script:usedRememberedForm=$false
     if (-not $script:CampusPreferences) { return $false }
     $id = [string]$script:CampusPreferences.DefaultAccount
@@ -99,7 +101,7 @@ function Confirm-CampusAccount($Sample) {
             if ($null -ne $saved) {
                 if ($saved -is [pscredential] -and $saved.UserName -ceq $id) {
                     if (Try-CampusRememberedForm $Sample $id) { return $true }
-                    if ([CampusRecovery.LoginScreen]::FillAccount($Sample.Window,$script:LoginGlyph,$id,$saved.GetNetworkCredential().Password)) { return $true }
+                    if (-not (Test-CampusMonitoringPaused) -and [CampusRecovery.LoginScreen]::FillAccount($Sample.Window,$script:LoginGlyph,$id,$saved.GetNetworkCredential().Password)) { return $true }
                 }
                 Set-CampusStatus 'account' '正在等待天翼显示可填写的账号和密码框'
                 return $false
@@ -117,10 +119,11 @@ function Confirm-CampusAccount($Sample) {
 function Invoke-SingleConnection([scriptblock]$BeforeLogin,[ref]$OffCampus) {
     # Older logon tasks pass a callback that rewrites the official client's account.
     # Keep the parameter for installed callers. The current tray setting owns account selection.
+    if (Test-CampusMonitoringPaused) { return $false }
     $lock = Get-AuthenticationLock -TimeoutMs 90000
     if (-not $lock) { return $false }
     try {
-        if (-not (Restore-OwnedAdapter)) { return $false }
+        if (-not (Restore-OwnedAdapter) -or (Test-CampusMonitoringPaused)) { return $false }
         $onCampus = (Get-PhysicalLink) -eq 'Campus'
         if ($null -ne $OffCampus) { $OffCampus.Value = -not $onCampus }
         if (-not $onCampus) { $script:pageRecovery=$null; return $false }
@@ -147,6 +150,12 @@ function Invoke-MonitorPass {
     if (-not $lock) { return 3 }
     try {
         if (-not (Restore-OwnedAdapter)) { return 3 }
+        if (Test-CampusMonitoringPaused) {
+            $script:fails=0; $script:pageRecovery=$null; $script:retryClient=$false; $script:accountPending=$false
+            $script:idlePhase='paused'
+            Set-CampusStatus 'paused' '可以在天翼校园中手动换号。完成后请右键托盘，选择“恢复监测”。'
+            return 60
+        }
         if (-not (Update-CampusPreferences)) { return 5 }
         Invoke-CommandFile
         $link = Get-PhysicalLink
@@ -164,16 +173,19 @@ function Invoke-MonitorPass {
         }
         $direct = Test-Internet
         if ($direct) { Clear-CampusRememberedAttempt }
-        if ($direct -and -not (Restore-PendingCampusProxy)) { return 5 }
+        if ($direct -and -not (Restore-PendingCampusProxy)) {
+            $script:idlePhase='proxy-wait'
+            return $CheckIntervalSec
+        }
         $proxyFault = $false
         if ($direct -and $script:CampusPreferences.ProxyEnabled) {
             $exe = Get-SelectedVergeExecutable $Config.clash_config_path
-            if ($exe -and ($script:verifyAfterWake -or (Get-VergeGui $exe))) {
+            if ($exe) {
                 $proxyFault = -not (Test-VergeHealth $HttpProbeTargets $ProbeTimeoutMs $Config.clash_config_path)
             }
         }
         if ($direct -and -not $proxyFault) {
-            $script:fails = 0; $script:campusWasUsable = $true; $script:verifyAfterWake = $false
+            $script:fails = 0; $script:campusWasUsable = $true
             $script:pageRecovery=$null; $script:retryClient = $false
             if ($script:outageAnnounced) { Send-Toast '校园网已恢复上网'; $script:outageAnnounced = $false }
             Set-CampusStatus 'online' '校园网已联网，正在监测'
@@ -192,11 +204,19 @@ function Invoke-MonitorPass {
             Set-CampusStatus 'online' '当前网络可以上网，正在核验校园网直连'
             return $CheckIntervalSec
         }
-        if ($proxyFault -and [datetime]::UtcNow -lt $script:nextProxyRepair) { return 10 }
-        if ($proxyFault) { $script:nextProxyRepair = [datetime]::UtcNow.AddMinutes(2) }
-        $script:verifyAfterWake = $true
+        if ($proxyFault) {
+            $script:fails=0; $script:campusWasUsable=$true
+            if (Invoke-CampusRecovery -RepairProxy) {
+                Set-CampusStatus 'online' '校园网与代理转发已验证'
+                $script:idlePhase='online'
+            } else {
+                Set-CampusStatus 'proxy-wait' ('校园网已联网，'+$script:vergeProbeReason)
+                $script:idlePhase='proxy-wait'
+            }
+            return $CheckIntervalSec
+        }
         $script:workingBeforeRecovery = $false
-        $recovered = Invoke-CampusRecovery -RepairProxy:$proxyFault
+        $recovered = Invoke-CampusRecovery
         if ($script:workingBeforeRecovery) {
             $script:fails = 0; $script:campusWasUsable = $true
             if (-not $recovered) { Set-CampusStatus 'online' '当前网络可以上网，正在核验校园网直连'; return $CheckIntervalSec }
@@ -206,7 +226,7 @@ function Invoke-MonitorPass {
         }
         if ($recovered -and -not @(Get-PendingCampusProxyPaths).Count -and (Test-CompleteConnection)) {
             Clear-CampusRememberedAttempt
-            $script:fails = 0; $script:campusWasUsable = $true; $script:verifyAfterWake = $false
+            $script:fails = 0; $script:campusWasUsable = $true
             $script:pageRecovery=$null; $script:retryClient = $false
             if ($script:outageAnnounced) { Send-Toast '校园网已恢复上网'; $script:outageAnnounced = $false }
             Set-CampusStatus 'online' '校园网已恢复，外网验证通过'
@@ -224,7 +244,6 @@ function Invoke-MonitorPass {
                 return 3
             }
             $msg = if ($script:loginTimedOut) { '尚未识别到可点击的登录按钮，稍后重试' }
-                   elseif ($proxyFault) { '校园网可用，代理链路待恢复，稍后重试' }
                    else { '校园网认证尚未通过，稍后重试' }
             Set-CampusStatus 'error' $msg
         }

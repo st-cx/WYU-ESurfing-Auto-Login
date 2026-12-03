@@ -86,7 +86,7 @@ Write-Output 'PASS: away cadence, rapid DHCP checks and one notification per out
         Assert (-not $script:events.Count) 'Routine recovery restarted an already usable client.'
         [IO.File]::WriteAllText($file,'restart-client')
         Invoke-CommandFile
-        Assert (($script:events -join ',') -eq 'stop,start,wait7' -and -not [IO.File]::Exists($file)) 'The manual command did not restart the client and apply the configured startup grace.'
+        Assert (($script:events[0..1] -join ',') -eq 'stop,start' -and ($script:events -eq 'wait1').Count -eq 7 -and -not [IO.File]::Exists($file)) 'Manual restart did not apply the interruptible seven second grace period.'
     } finally {
         if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }
         [IO.Directory]::Delete($Root)

@@ -46,6 +46,9 @@ try {
         $script:badStart=$true
         Assert (-not (Restore-AuthNetworkContext $journal) -and [IO.File]::Exists($journal)) 'A failed restart lost its journal.'
         $script:badStart=$false
+        Assert (-not (Restore-AuthNetworkContext $journal) -and -not $script:gui) 'Second caller ignored persisted retry cooldown.'
+        $retry=[IO.File]::ReadAllText($journal) | ConvertFrom-Json
+        $retry.retry_after=0; Save-AuthNetworkState $journal $retry
         Assert (Restore-AuthNetworkContext $journal) 'A retry failed to restore the proxy.'
         Assert ($script:gui -and $script:listener -and $script:service -eq 'Running' -and $script:tun -eq ($flags -ne 1)) 'The original runtime was not restored.'
         Assert ($script:lan.Flags -eq $flags -and -not [IO.File]::Exists($journal)) 'Original LAN flags were not restored.'
@@ -69,6 +72,38 @@ try {
         Assert ($script:lan.Flags -eq 5 -and $script:lan.Pac -like '*new-user-choice*' -and $script:lan.Bypass -eq 'new-bypass') 'A PAC changed by the user during login was overwritten by the older snapshot.'
     }
     Write-Output 'PASS: user-edited PAC, bypass and flags survive a guard check and final Verge restoration.'
+
+    $script:lan=[pscustomobject]@{Flags=3;Server='http=127.0.0.1:7897;https=localhost:7897';Bypass='keep-me';Pac=''}
+    $script:port=7897; $script:okPort=7900; $script:gui=$true; $script:tun=$true; $script:stops=0; $script:opens=0
+    function Invoke-ClashApi { [pscustomobject]@{'mixed-port'=$script:port; mode='rule'; tun=@{enable=$true}} }
+    function Test-VergePort([int]$Port) { return $Port -eq $script:port }
+    function Test-InternetHttp($Targets,$TimeoutMs,$Proxy) { return ($Proxy -and $Proxy.Address.Port -eq $script:okPort) }
+    function Stop-VergeForLogin { $script:stops++; throw 'Unexpected restart' }
+    function Open-VergeGui { $script:opens++ }
+    function Get-Process { return @() }
+    $saved=New-VergeRecoveryState 'fixture\clash-verge.exe' $false
+    $saved.restore_failures=4 # Also exercise a recovery journal written by the previous release.
+    Save-AuthNetworkState $journal $saved
+    $script:port=7900
+    Assert (Restore-AuthNetworkContext $journal) 'Port drift blocked the recovery of a running core.'
+    Assert ($script:lan.Server -ceq 'http=127.0.0.1:7900;https=localhost:7900' -and $script:lan.Bypass -ceq 'keep-me') 'The old local port was incorrectly restored.'
+    $script:tun=$false
+    Assert (Test-VergeHealth @() 100 '') 'A working Windows proxy was labeled broken while the TUN adapter was registering.'
+    $script:lan.Server='127.0.0.1:7897'
+    Assert (Repair-OnlineVerge @() 100 '') 'A stale Windows route was not switched to the verified live controller port.'
+    Assert ($script:lan.Server -ceq '127.0.0.1:7900') 'Confirmed active port was not written.'
+    $script:okPort=0
+    foreach ($i in 1..3) { Assert (-not (Repair-OnlineVerge @() 100 '')) 'A failed upstream probe was reported as healthy.' }
+    $script:lan.Server='127.0.0.1:7777'; $script:okPort=7900
+    Assert (-not (Repair-OnlineVerge @() 100 '') -and $script:lan.Server -ceq '127.0.0.1:7777') 'Overwrote a manually selected proxy.'
+    $script:gui=$false
+    function Test-CampusProxyRestoreReady { return $false }
+    [void](Repair-OnlineVerge @() 100 '')
+    Assert ($script:opens -eq 0) 'Missing GUI launched without direct campus proof.'
+    function Test-CampusProxyRestoreReady { return $true }
+    [void](Repair-OnlineVerge @() 100 '')
+    Assert ($script:opens -eq 1 -and $script:stops -eq 0) 'Proxy-only checks restarted a working proxy or failed to launch a missing one.'
+    Write-Output 'PASS: live fallback port, delayed TUN, upstream timeout, saved settings, manual endpoints and missing GUI are handled without a restart loop.'
 } finally {
     if ([IO.File]::Exists($journal)) { [IO.File]::Delete($journal) }
     [IO.Directory]::Delete($scratch)

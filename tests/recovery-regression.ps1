@@ -22,6 +22,7 @@ function Release-AuthenticationLock($Mutex) {}
 function Log([string]$Message) {}
 function Send-Toast([string]$Message) { $script:notices += $Message }
 function Enter-AuthNetworkContext { $script:pending=$true; $script:events.Add('enter') }
+function Repair-OnlineVerge { $script:events.Add('check-proxy'); return $true }
 function Get-PendingCampusProxyPaths { if ($script:pending) { $NetworkStatePath } }
 function Update-AuthNetworkContext {}
 function Update-LoginGuard { $script:events.Add('update') }
@@ -49,7 +50,8 @@ Write-Output 'PASS: proxy isolation covers restart, login, and authentication, f
 
 $script:events.Clear()
 function Test-Internet { return $true }
-Assert-True (Invoke-CampusRecovery -RepairProxy) 'A healthy campus connection must permit a proxy-only restart.'
+Assert-True (Invoke-CampusRecovery -RepairProxy) 'A healthy campus connection must permit checking the live proxy.'
+Assert-True ($script:events.Contains('check-proxy') -and -not $script:events.Contains('enter')) 'A proxy-only fault entered the destructive authentication context.'
 Assert-True (-not $script:events.Contains('restart') -and -not $script:events.Contains('click') -and -not $script:events.Contains('bounce')) 'A broken proxy must not restart the campus client, submit authentication, or bounce Ethernet.'
 Write-Output 'PASS: a proxy-only failure leaves a healthy campus session and its network adapter up.'
 $script:events.Clear()

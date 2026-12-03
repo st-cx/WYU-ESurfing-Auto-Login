@@ -48,7 +48,7 @@ function Start-ScheduledTask {
 }
 $root=Join-Path ([IO.Path]::GetTempPath()) ('campus-update-test-'+[guid]::NewGuid().ToString('N'))
 $script:CampusAuthMutexName='Local\'+[IO.Path]::GetFileName($root)
-$script:packageVersion='1.8.1'
+$script:packageVersion='1.9.0'
 $files=Get-CampusProgramFiles
 Assert ($files -notcontains 'default-account.txt') 'A release may not supply a personal default account.'
 Assert ($files -notcontains 'campus-settings.json' -and $files -contains 'tools\settings.ps1' -and $files -contains 'settings-store.ps1') 'The updater must ship the account settings UI and preserve local preferences.'
@@ -94,7 +94,7 @@ try {
             Assert ($script:fixture.State -eq 'Running' -and [IO.File]::ReadAllText($report.LogFile).Contains('fixture: could not start')) 'Rollback did not restart the old task or log the primary cause.'
         } else {
             $residentPath=Join-Path $script:destination 'CampusNetMonitor.exe'
-            Assert ($script:fixture.Actions[0].Execute -ieq $residentPath -and [Diagnostics.FileVersionInfo]::GetVersionInfo($residentPath).FileVersion -eq '1.8.1.0') 'The scheduled task does not start the installed lightweight host.'
+            Assert ($script:fixture.Actions[0].Execute -ieq $residentPath -and [Diagnostics.FileVersionInfo]::GetVersionInfo($residentPath).FileVersion -eq '1.9.0.0') 'The scheduled task does not start the installed lightweight host.'
             if($failure){throw $failure}
             Assert ((Get-FileHash $watch).Hash -eq (Get-FileHash (Join-Path $RepoRoot 'watchdog.ps1')).Hash) 'The installed worker is not the package version.'
             Assert ([IO.File]::ReadAllText($auto) -ceq $oldAuto) 'The public updater changed a separate login tool.'

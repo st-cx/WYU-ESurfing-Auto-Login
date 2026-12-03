@@ -292,6 +292,28 @@ namespace CampusRecovery {
         }
     }
 
+    public static class MonitorControl {
+        public const string FileName="monitor-paused";
+        internal const string Instructions="可以在天翼校园中手动换号。完成后请右键托盘，选择“恢复监测”。";
+        public static bool IsPaused(string root) { return File.Exists(Path.Combine(root,FileName)); }
+        public static void SetPaused(string root,bool paused) {
+            string marker=Path.Combine(root,FileName);
+            if (paused) {
+                using (File.Open(marker,FileMode.OpenOrCreate,FileAccess.Write,FileShare.ReadWrite)) {}
+            }
+            // A control command left over from before the handoff must not run after a manual login.
+            File.Delete(Path.Combine(root,"command.txt"));
+            if (!paused) File.Delete(marker);
+            StatusTray.RequestWake();
+        }
+        internal static bool AuthenticationIdle() {
+            using (var mutex=new Mutex(false,@"Global\CampusNetAuthenticationMutex")) {
+                try { if (!mutex.WaitOne(0)) return false; } catch (AbandonedMutexException) { }
+                mutex.ReleaseMutex(); return true;
+            }
+        }
+    }
+
     public static class StatusTray {
         static readonly AutoResetEvent WakeEvent = new AutoResetEvent(false);
         static readonly ManualResetEvent TrayReady = new ManualResetEvent(false);
@@ -352,6 +374,9 @@ namespace CampusRecovery {
         internal static TrayTone Describe(string phase, out string title) {
             switch (phase) {
                 case "online": title = "已连接"; return TrayTone.Online;
+                case "paused": title = "已暂停监测"; return TrayTone.Waiting;
+                case "pausing": title = "正在暂停监测"; return TrayTone.Waiting;
+                case "proxy-wait": title = "校园网已连接"; return TrayTone.Online;
                 case "error": title = "连接异常"; return TrayTone.Error;
                 case "away": title = "等待接入校园网"; return TrayTone.Waiting;
                 case "adapter": title = "等待网卡就绪"; return TrayTone.Waiting;
@@ -370,8 +395,20 @@ namespace CampusRecovery {
             card.AddText(detail,0); card.Fit(); return card;
         }
 
-        internal static ContextMenuStrip MakeSettingsMenu(Action<bool> open) {
+        internal static ContextMenuStrip MakeSettingsMenu(Action<bool> open,string root) {
             var menu = new ContextMenuStrip { ShowImageMargin = false };
+            var toggle=new ToolStripMenuItem { Name="Monitoring" };
+            Action refresh=delegate { toggle.Text=MonitorControl.IsPaused(root) ? "恢复监测" : "暂停监测（手动换号）"; };
+            toggle.Click+=delegate {
+                try { MonitorControl.SetPaused(root,!MonitorControl.IsPaused(root)); refresh(); }
+                catch (Exception error) {
+                    Trace.WriteLine(error.GetType().Name);
+                    MessageBox.Show("无法保存监测状态，请重新打开菜单后再试。","校园网监测",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+                }
+            };
+            refresh(); menu.Opening+=delegate { refresh(); };
+            menu.Items.Add(toggle);
+            menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("添加账号…",null,delegate { open(true); }).Name = "AddAccount";
             menu.Items.Add("账号与设置…",null,delegate { open(false); }).Name = "Settings";
             return menu;
@@ -400,7 +437,7 @@ namespace CampusRecovery {
             bool pinned;
             internal TrayContext(string file) {
                 path = file;
-                menu = MakeSettingsMenu(OpenSettings);
+                menu = MakeSettingsMenu(OpenSettings,Path.GetDirectoryName(file));
                 menu.Opening += delegate { HidePanel(); };
                 icon.ContextMenuStrip = menu;
                 UpdateIcon(); icon.Visible = true;
@@ -463,6 +500,8 @@ namespace CampusRecovery {
             internal void Poll() {
                 try {
                     string body = File.ReadAllText(path,Encoding.UTF8);
+                    if (MonitorControl.IsPaused(Path.GetDirectoryName(path)) && !body.StartsWith("paused\r\n") && !body.StartsWith("paused\n"))
+                        body="pausing\n正在等当前操作结束，显示“已暂停监测”后即可手动换号。";
                     int split = body.IndexOf('\n');
                     if (split >= 0 && body != snapshot) {
                         string nextPhase = body.Substring(0,split).Trim();

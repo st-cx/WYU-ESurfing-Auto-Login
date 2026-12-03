@@ -50,3 +50,22 @@ Check (-not (& $sessionCheck)) 'A local-only Windows profile was mistaken for a 
 $script:profile='Internet'; $script:routed=$false
 Check (-not (& $sessionCheck)) 'A stale Windows Internet flag suppressed real offline recovery.'
 Write-Output 'PASS: protecting existing traffic requires the campus physical route, Windows Internet status and a fresh HTTP response.'
+
+$manual=New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('campus-manual-'+[guid]::NewGuid().ToString('N')))
+$script:CampusPausePath=Join-Path $manual.FullName 'monitor-paused'
+try {
+    [IO.File]::WriteAllText($script:CampusPausePath,'')
+    $script:passes=0; $script:pending=$true
+    function Test-Internet { $script:passes++; return $true }
+    function Invoke-CommandFile { throw 'Automation took control while manual mode was active.' }
+    [void](Invoke-MonitorPass)
+    [void](Invoke-SingleConnection)
+    Check ($script:passes -eq 0 -and $script:pending -and $script:idlePhase -eq 'paused') 'A paused worker probed or restored the proxy.'
+} finally {
+    [IO.File]::Delete($script:CampusPausePath)
+    [IO.Directory]::Delete($manual.FullName)
+}
+function Invoke-CommandFile {}
+[void](Invoke-MonitorPass)
+Check ($script:passes -eq 1 -and !$script:pending -and $script:idlePhase -eq 'online') 'Resume failed to recheck the campus before releasing the pending proxy.'
+Write-Output 'PASS: paused resident and embedded logon paths leave pending state and manual login alone until resume.'

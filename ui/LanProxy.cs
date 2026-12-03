@@ -2,8 +2,24 @@
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Text;
 
 namespace CampusRecovery {
+    public static class ProcessImage {
+        [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,int id);
+        [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+        static extern bool QueryFullProcessImageName(IntPtr process,int flags,StringBuilder path,ref int size);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr process);
+        public static string Read(int id) {
+            IntPtr handle=OpenProcess(0x1000,false,id); // PROCESS_QUERY_LIMITED_INFORMATION
+            if (handle==IntPtr.Zero) return null;
+            try {
+                int size=32768; var path=new StringBuilder(size);
+                return QueryFullProcessImageName(handle,0,path,ref size) ? path.ToString() : null;
+            } finally { CloseHandle(handle); }
+        }
+    }
     public static class FileCommit {
         [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
         static extern bool MoveFileEx(string source,string destination,int flags);
@@ -23,6 +39,31 @@ namespace CampusRecovery {
         public string Pac { get; set; }
     }
     public static class LanProxy {
+        // WinINet accepts a single endpoint or a list of protocol-specific entries.
+        static readonly Regex LocalEndpoint=new Regex(@"^(?:(http|https|ftp|socks)=)?((?:http://)?(?:127\.0\.0\.1|localhost|\[::1\]):)([0-9]{1,5})$",RegexOptions.IgnoreCase);
+        public static int HttpPort(string server) {
+            int fallback=0;
+            foreach (string value in (server??"").Split(';')) {
+                Match m=LocalEndpoint.Match(value.Trim());
+                int port;
+                if (!m.Success || !Int32.TryParse(m.Groups[3].Value,out port) || port<1 || port>65535) continue;
+                if (String.Equals(m.Groups[1].Value,"http",StringComparison.OrdinalIgnoreCase)) return port;
+                if (m.Groups[1].Length==0) fallback=port;
+            }
+            return fallback;
+        }
+        public static string ReplaceLocalPort(string server,int original,int active) {
+            if (original==active || active<1 || active>65535 || String.IsNullOrEmpty(server)) return server;
+            var entries=server.Split(';');
+            for (int i=0;i<entries.Length;i++) {
+                Match m=LocalEndpoint.Match(entries[i].Trim());
+                if (m.Success && Int32.Parse(m.Groups[3].Value)==original) {
+                    int index=entries[i].IndexOf(m.Value,StringComparison.Ordinal)+m.Groups[3].Index;
+                    entries[i]=entries[i].Remove(index,m.Groups[3].Length).Insert(index,active.ToString());
+                }
+            }
+            return String.Join(";",entries);
+        }
         [StructLayout(LayoutKind.Sequential)] struct Options {
             public int Size; public IntPtr Connection; public int Count, Error; public IntPtr Items;
         }
