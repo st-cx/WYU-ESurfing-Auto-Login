@@ -27,13 +27,24 @@ try {
     $calls = [Collections.Generic.List[bool]]::new()
     $handler = [Action[bool]]{ param($add) $calls.Add($add) }
     $menuFactory = [CampusRecovery.StatusTray].GetMethod('MakeSettingsMenu',[Reflection.BindingFlags]'Static,NonPublic')
-    $menu = $menuFactory.Invoke($null,[object[]]@($handler))
+    $root=New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('campus-tray-'+[guid]::NewGuid().ToString('N')))
+    $menu = $menuFactory.Invoke($null,[object[]]@($handler,$root.FullName))
     try {
-        if ($menu.Items.Count -ne 2 -or $menu.Items[0].Text -cne '添加账号…' -or $menu.Items[1].Text -cne '账号与设置…') { throw 'Tray account commands are missing.' }
-        $menu.Items[0].PerformClick()
-        $menu.Items[1].PerformClick()
+        if ($menu.Items['AddAccount'].Text -cne '添加账号…' -or $menu.Items['Settings'].Text -cne '账号与设置…') { throw 'Tray account commands are missing.' }
+        $menu.Items['AddAccount'].PerformClick()
+        $menu.Items['Settings'].PerformClick()
         if ($calls.Count -ne 2 -or -not $calls[0] -or $calls[1]) { throw 'Tray commands selected the wrong settings mode.' }
-    } finally { $menu.Dispose() }
+        $toggle=$menu.Items['Monitoring']
+        if ($toggle.Text -cne '暂停监测（手动换号）') { throw 'Missing pause command.' }
+        $toggle.PerformClick()
+        if (-not [CampusRecovery.MonitorControl]::IsPaused($root.FullName) -or $toggle.Text -cne '恢复监测') { throw 'Pause was not persisted.' }
+        $reopened=$menuFactory.Invoke($null,[object[]]@($handler,$root.FullName))
+        try {
+            if ($reopened.Items['Monitoring'].Text -cne '恢复监测') { throw 'Pause did not survive reopening.' }
+            $reopened.Items['Monitoring'].PerformClick()
+            if ([CampusRecovery.MonitorControl]::IsPaused($root.FullName)) { throw 'Resume did not clear manual mode.' }
+        } finally { $reopened.Dispose() }
+    } finally { $menu.Dispose(); [IO.File]::Delete((Join-Path $root.FullName 'monitor-paused')); [IO.Directory]::Delete($root.FullName) }
     $makeCommand = [CampusRecovery.StatusTray].GetMethod('SettingsStartInfo',[Reflection.BindingFlags]'Static,NonPublic')
     $path = Join-Path ([IO.Path]::GetTempPath()) '校园网 & tray (test)!\status.txt'
     $script = Join-Path (Split-Path -Parent $path) 'tools\settings.ps1'

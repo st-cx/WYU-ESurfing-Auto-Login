@@ -99,8 +99,17 @@ $channel.SendPlan(($plan|ConvertTo-Json -Compress))
     Wait-For { (Starts) -ge 2 }
     Start-Sleep -Seconds 2
     Assert ((Starts) -eq 2) ('One configuration write was lost or repeatedly relaunched the worker; starts='+(Starts))
-    [IO.File]::WriteAllText((Join-Path $dir 'command.txt'),'hold')
+    $marker=Join-Path $dir 'monitor-paused'
+    [IO.File]::WriteAllText($marker,'')
+    Wait-For { [IO.File]::ReadAllLines((Join-Path $dir 'status.txt'))[0] -eq 'paused' }
+    [IO.File]::WriteAllText($settings,'{"fixture":true}')
+    Start-Sleep -Seconds 2
+    Assert ((Starts) -eq 2) 'Changing settings during manual login started a worker.'
+    [IO.File]::Delete($marker)
     Wait-For { (Starts) -eq 3 }
+    Start-Sleep -Seconds 1
+    [IO.File]::WriteAllText((Join-Path $dir 'command.txt'),'hold')
+    Wait-For { (Starts) -eq 4 }
     $child=Get-Process -Id ([int][IO.File]::ReadAllLines((Join-Path $dir 'starts.txt'))[-1])
     $fixture.Kill(); $fixture.WaitForExit()
     Assert ($child.WaitForExit(8000)) 'Stopping the host left its old worker running.'

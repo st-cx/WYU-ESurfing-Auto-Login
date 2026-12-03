@@ -1,5 +1,11 @@
 ﻿# Shared by the resident watchdog and the optional CampusNetAuto logon task.
 $script:CampusModuleDir = $PSScriptRoot
+$script:CampusPausePath = Join-Path $PSScriptRoot 'monitor-paused'
+
+function Test-CampusMonitoringPaused { return [IO.File]::Exists($script:CampusPausePath) }
+function Assert-CampusMonitoringActive {
+    if (Test-CampusMonitoringPaused) { throw [OperationCanceledException]::new('监测已暂停') }
+}
 
 function Initialize-CampusNative {
     if ('CampusRecovery.LanProxy' -as [type]) { return }
@@ -35,6 +41,7 @@ function Write-CampusFile([string]$Path, [string]$Body) {
 }
 
 function Set-CampusStatus([string]$Phase, [string]$Message) {
+    if ($Phase -ne 'paused' -and (Test-CampusMonitoringPaused)) { return }
     $body = $Phase + [Environment]::NewLine + $Message
     $file = Join-Path $script:CampusModuleDir 'status.txt'
     try {
@@ -49,8 +56,9 @@ function Get-VergeExecutable {
     $prefs = Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev\verge.yaml'
     if (-not [IO.File]::Exists($prefs)) { return }
     $running = Get-Process -Name 'clash-verge' -ErrorAction SilentlyContinue |
-        Where-Object { $_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId -and $_.Path } | Select-Object -First 1
-    $candidates = @($running.Path)
+        Where-Object SessionId -eq ([Diagnostics.Process]::GetCurrentProcess().SessionId) | Select-Object -First 1
+    $candidates = @()
+    if ($running) { Initialize-CampusNative; $candidates += [CampusRecovery.ProcessImage]::Read($running.Id) }
     foreach ($key in @('HKCU:\Software','HKLM:\Software','HKLM:\Software\WOW6432Node')) {
         $item = Get-ItemProperty -LiteralPath ($key+'\Microsoft\Windows\CurrentVersion\Uninstall\Clash Verge') -ErrorAction SilentlyContinue
         if ($item.InstallLocation) { $candidates += [IO.Path]::Combine($item.InstallLocation.Trim('"'),'clash-verge.exe') }
@@ -89,8 +97,11 @@ function Get-SelectedVergeExecutable([string]$ClashConfigPath) {
 }
 
 function Get-VergeGui([string]$Exe) {
+    if (-not $Exe) { return }
+    Initialize-CampusNative
     Get-Process -Name 'clash-verge' -ErrorAction SilentlyContinue | Where-Object {
-        $_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId -and $_.Path -ieq $Exe
+        $_.SessionId -eq [Diagnostics.Process]::GetCurrentProcess().SessionId -and
+            [CampusRecovery.ProcessImage]::Read($_.Id) -ieq $Exe
     }
 }
 
@@ -98,6 +109,28 @@ function Test-VergePort([int]$Port) {
     $tcp = [Net.Sockets.TcpClient]::new()
     try { return $tcp.ConnectAsync([Net.IPAddress]::Loopback,$Port).Wait(750) -and $tcp.Connected }
     catch { return $false } finally { $tcp.Dispose() }
+}
+
+function Get-VergeRuntime($Prefs) {
+    $core=$null
+    $controller=Get-LocalClashController $Prefs.runtime -ObservedConfig ([ref]$core)
+    if ($controller -and -not $core) { try { $core=Invoke-ClashApi $controller } catch {} }
+    $port=[int]$core.'mixed-port'
+    if ($port -lt 1 -or $port -gt 65535) {
+        $port=0
+        try {
+            foreach ($line in [IO.File]::ReadLines($Prefs.runtime)) {
+                if ($line -match '^mixed-port:[ \t]*(\d{1,5})\b') { $port=[int]$Matches[1]; break }
+            }
+        } catch [IO.IOException] {} catch [UnauthorizedAccessException] {}
+        if ($port -lt 1 -or $port -gt 65535) { $port=[int]$Prefs.port }
+    }
+    return [pscustomobject]@{Port=$port; Core=$core; Controller=$controller}
+}
+
+function Test-VergeForwarding([int]$Port,[object[]]$Targets,[int]$TimeoutMs) {
+    if ($Port -lt 1 -or $Port -gt 65535) { return $false }
+    return (Test-InternetHttp -Targets $Targets -TimeoutMs $TimeoutMs -Proxy ([Net.WebProxy]::new('http://127.0.0.1:'+$Port)))
 }
 
 function Read-LanSettings { Initialize-CampusNative; return [CampusRecovery.LanProxy]::Read() }
@@ -123,14 +156,15 @@ function New-VergeRecoveryState([string]$Exe,[bool]$Repair) {
     $gui = [bool](Get-VergeGui $Exe)
     $lan = Read-LanSettings
     $core = $null
-    $controller = Get-LocalClashController $prefs.runtime
-    if ($controller) { try { $core = Invoke-ClashApi $controller } catch {} }
+    $runtime = Get-VergeRuntime $prefs
+    $core = $runtime.Core
     $service = Get-Service -Name 'clash_verge_service' -ErrorAction SilentlyContinue
     $activeTun = Test-ClashTunActive
     if ($core -and $core.tun) { $activeTun = $activeTun -or [bool]$core.tun.enable }
     $usePrefs = $Repair -or -not $gui
     return [pscustomobject]@{
-        version = 2; exe = $Exe; runtime = $prefs.runtime; port = $prefs.port
+        version = 2; exe = $Exe; runtime = $prefs.runtime; port = $runtime.Port
+        configured_port = $prefs.port
         restart_gui = $gui -or $prefs.proxy -or $prefs.tun -or $activeTun -or [bool]$core
         service_running = [bool]($service -and $service.Status -eq 'Running')
         tun = $activeTun -or ($usePrefs -and $prefs.tun)
@@ -144,6 +178,7 @@ function New-VergeRecoveryState([string]$Exe,[bool]$Repair) {
 }
 
 function Stop-VergeForLogin($State) {
+    Assert-CampusMonitoringActive
     $gui = @(Get-VergeGui $State.exe)
     if ($gui.Count) { $gui | Stop-Process -Force -ErrorAction Stop }
     $service = Get-Service -Name 'clash_verge_service' -ErrorAction SilentlyContinue
@@ -170,10 +205,19 @@ function Save-VergeLanChanges([string]$StatePath,$State,$Lan) {
     if (-not $changed.Count) { return }
     if (Get-VergeGui $State.exe) {
         # A late automatic Verge launch can put its own local endpoint back.
-        $localProxy = '^(?:127\.0\.0\.1|localhost|\[::1\]):' + $State.port + '$'
-        $vergeProxy = ($Lan.Flags -band 2) -and $Lan.Server -match $localProxy
+        $localPort = [CampusRecovery.LanProxy]::HttpPort($Lan.Server)
+        $vergeProxy = ($Lan.Flags -band 2) -and $localPort -gt 0 -and
+            ($localPort -eq $State.port -or $localPort -eq (Get-VergeRuntime $State).Port)
         $vergePac = ($Lan.Flags -band 4) -and $Lan.Pac -and $Lan.Pac -ceq $saved.Pac
-        if ($vergeProxy -or $vergePac) { return }
+        if ($vergeProxy -or $vergePac) {
+            # Accept independently edited exclusions even when Verge itself just rewrote the port.
+            if ($changed -contains 'Bypass' -and $Lan.Bypass -cne $saved.Bypass) {
+                $saved.Bypass=$Lan.Bypass
+                $State.lan=Convert-LanSnapshot ($saved | ConvertTo-Json -Compress)
+                Save-AuthNetworkState $StatePath $State
+            }
+            return
+        }
     }
     foreach ($key in $changed) { $saved.$key = $Lan.$key }
     $State.lan = Convert-LanSnapshot ($saved | ConvertTo-Json -Compress)
@@ -182,15 +226,17 @@ function Save-VergeLanChanges([string]$StatePath,$State,$Lan) {
 }
 
 function Suspend-VergeContext($State,[string]$StatePath) {
+    Assert-CampusMonitoringActive
     Set-CampusStatus 'proxy-off' '正在暂停 Clash Verge、系统代理和 TUN'
     Stop-VergeForLogin $State
     $until = [datetime]::UtcNow.AddSeconds(12)
     do {
+        Assert-CampusMonitoringActive
         $lan = Read-LanSettings
         if ($lan.Flags -band 14) { Disable-LanProxy }
         $direct = Read-LanSettings
         if (-not ($direct.Flags -band 14) -and -not (Test-ClashTunActive) -and
-            -not (Test-VergePort $State.port) -and -not (Get-VergeGui $State.exe)) {
+            -not (Get-VergeGui $State.exe)) {
             $snapshot = Convert-LanSnapshot ($direct | ConvertTo-Json -Compress)
             $State | Add-Member -Force -NotePropertyName direct_lan -NotePropertyValue $snapshot
             Save-AuthNetworkState $StatePath $State
@@ -198,10 +244,11 @@ function Suspend-VergeContext($State,[string]$StatePath) {
         }
         Start-Sleep -Milliseconds 400
     } while ([datetime]::UtcNow -lt $until)
-    throw '系统代理、代理端口或 TUN 仍然活动。'
+    throw '系统代理、Clash Verge 或 TUN 仍然活动。'
 }
 
 function Open-VergeGui([string]$Exe) {
+    Assert-CampusMonitoringActive
     if (-not [IO.File]::Exists($Exe) -or [IO.Path]::GetFileName($Exe) -ine 'clash-verge.exe') { throw '未找到 Clash Verge。' }
     $shell = New-Object -ComObject Shell.Application
     try { $shell.ShellExecute($Exe,'',[IO.Path]::GetDirectoryName($Exe),'open',0) }
@@ -209,61 +256,58 @@ function Open-VergeGui([string]$Exe) {
 }
 
 function Restore-VergeContext([string]$StatePath,$State) {
-    Set-CampusStatus 'restore' '校园网直连已验证，正在恢复 Clash Verge'
+    Assert-CampusMonitoringActive
+    if (-not $State.restore_failures) { Set-CampusStatus 'restore' '校园网直连已验证，正在恢复 Clash Verge' }
     Save-VergeLanChanges $StatePath $State (Read-LanSettings)
     $saved = Convert-LanSnapshot $State.lan -Open
-    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-    if ($State.restore_failures -gt 0 -and ($now - [long]$State.last_relaunch) -ge 60) {
-        $State.last_relaunch = $now
-        Save-AuthNetworkState $StatePath $State
-        Stop-VergeForLogin $State
-    }
+    $activePort=[int]$State.port
+    $script:vergeRestoreStage='后台服务'
     if ($State.service_running) {
         $service = Get-Service -Name 'clash_verge_service' -ErrorAction Stop
         if ($service.Status -ne 'Running') { Start-Service -InputObject $service -ErrorAction Stop }
     }
     if ($State.restart_gui) {
+        $script:vergeRestoreStage='程序启动'
         if (-not (Get-VergeGui $State.exe)) {
             if (-not (Test-CampusProxyRestoreReady)) { throw '校园网直连已中断，等待联网后再启动 Verge。' }
             Open-VergeGui $State.exe
         }
-        $until = [datetime]::UtcNow.AddSeconds(30)
-        do {
-            if ((Get-VergeGui $State.exe) -and (Test-VergePort $State.port)) { break }
-            Start-Sleep -Milliseconds 700
-        } while ([datetime]::UtcNow -lt $until)
-        if (-not (Get-VergeGui $State.exe) -or -not (Test-VergePort $State.port)) { throw '代理程序或本地端口尚未就绪。' }
-        $controller = Get-LocalClashController $State.runtime
+        $script:vergeRestoreStage='本地代理端口'
+        $runtime=Get-VergeRuntime $State
+        $activePort=$runtime.Port
+        if (-not (Get-VergeGui $State.exe) -or -not (Test-VergePort $activePort)) { throw '等待代理启动' }
+        $script:vergeRestoreStage='控制器和 TUN'
+        $controller = $runtime.Controller
         $patch = @{}
         if ($controller) {
-            $current = Invoke-ClashApi $controller
+            $current = $runtime.Core
             if ($State.mode -and $current.mode -ne $State.mode) { $patch.mode = $State.mode }
             if ([bool]$current.tun.enable -ne $State.tun) { $patch.tun = @{enable=[bool]$State.tun} }
-            if ($patch.Count) { Invoke-ClashApi $controller 'PATCH' $patch | Out-Null }
+            if ($patch.Count) { Assert-CampusMonitoringActive; Invoke-ClashApi $controller 'PATCH' $patch | Out-Null }
         } elseif ($State.mode) { throw '等待本地控制器核验原模式。' }
-        $until = [datetime]::UtcNow.AddSeconds(10)
-        do {
-            $coreOk = $true
-            if ($controller) {
-                $current = Invoke-ClashApi $controller
-                $coreOk = [bool]$current.tun.enable -eq $State.tun -and (-not $State.mode -or $current.mode -eq $State.mode)
-            }
-            if ($coreOk -and (Test-ClashTunActive) -eq $State.tun) { break }
-            if ([datetime]::UtcNow -ge $until) { throw 'TUN 尚未恢复到原状态。' }
-            Start-Sleep -Milliseconds 500
-        } while ($true)
+        if ($controller -and $patch.Count) { $current=Invoke-ClashApi $controller }
+        if (($controller -and ([bool]$current.tun.enable -ne $State.tun -or ($State.mode -and $current.mode -ne $State.mode))) -or
+            (Test-ClashTunActive) -ne $State.tun) { throw '等待 TUN 同步' }
     }
+    $script:vergeRestoreStage='Windows 代理设置'
     $lan = Read-LanSettings
+    if ($saved.Flags -band 2) {
+        $saved.Server=[CampusRecovery.LanProxy]::ReplaceLocalPort($saved.Server,$State.port,$activePort)
+        $saved.Server=[CampusRecovery.LanProxy]::ReplaceLocalPort($saved.Server,$State.configured_port,$activePort)
+    }
     if ($State.rebuild_proxy) {
         $flag = if ($State.pac_mode) { 4 } else { 2 }
         if (-not ($lan.Flags -band $flag)) {
             if ($State.pac_mode) { throw '正在等待 Clash 恢复 PAC。' }
-            $lan.Server = '127.0.0.1:' + $State.port
+            $lan.Server = '127.0.0.1:' + $activePort
             $lan.Flags = ($lan.Flags -bor 3)
         }
         $saved = $lan
     }
-    Set-LanSettings $saved
+    Assert-CampusMonitoringActive
+    if (@('Flags','Server','Bypass','Pac' | Where-Object { [string]$lan.$_ -cne [string]$saved.$_ }).Count -or $State.rebuild_proxy) {
+        Set-LanSettings $saved
+    }
     $verified = Read-LanSettings
     if (($verified.Flags -band 14) -ne ($saved.Flags -band 14) -or
         (($saved.Flags -band 2) -and ($verified.Server -ne $saved.Server -or $verified.Bypass -ne $saved.Bypass)) -or
@@ -275,13 +319,49 @@ function Test-VergeHealth([object[]]$Targets,[int]$TimeoutMs,[string]$ClashConfi
     if (-not $exe) { return $true }
     $prefs = Read-VergePreferences
     if (-not $prefs.proxy -and -not $prefs.tun) { return $true }
-    if (-not (Get-VergeGui $exe) -or -not (Test-VergePort $prefs.port)) { return $false }
-    if ($prefs.tun -and -not (Test-ClashTunActive)) { return $false }
-    if (-not $prefs.proxy) { return $true }
+    $script:vergeProbeReason='等待代理转发验证'
+    if (-not $prefs.proxy) {
+        $script:vergeTunObserved=Test-ClashTunActive
+        return (($script:vergeTunObserved -or (Get-VergeRuntime $prefs).Core.tun.enable) -and (Test-InternetHttp -Targets $Targets -TimeoutMs $TimeoutMs))
+    }
     $lan = Read-LanSettings
     $flag = if ($prefs.pac) { 4 } else { 2 }
-    if (-not ($lan.Flags -band $flag)) { return $false }
-    if (-not $prefs.pac -and $lan.Server -notmatch ('(?i)(?:^|=)(?:127\.0\.0\.1|localhost|\[::1\]):' + $prefs.port + '(?:;|$)')) { return $false }
-    $proxy = [Net.WebProxy]::new('http://127.0.0.1:'+$prefs.port)
-    return (Test-InternetHttp -Targets $Targets -TimeoutMs $TimeoutMs -Proxy $proxy)
+    if (-not ($lan.Flags -band $flag)) { $script:vergeProbeReason='等待 Windows 代理设置'; return $false }
+    $script:vergeProbePort=if ($prefs.pac) { (Get-VergeRuntime $prefs).Port } else { [CampusRecovery.LanProxy]::HttpPort($lan.Server) }
+    if (-not $script:vergeProbePort) { $script:vergeProbeReason='Windows 正在使用其他代理设置'; return $false }
+    return (Test-VergeForwarding $script:vergeProbePort $Targets $TimeoutMs)
+}
+
+# Called only for an already online campus session. Leave running processes and user-selected routes in place.
+function Repair-OnlineVerge([object[]]$Targets,[int]$TimeoutMs,[string]$ClashConfigPath) {
+    $exe=Get-SelectedVergeExecutable $ClashConfigPath
+    if (-not $exe) { return $true }
+    $prefs=Read-VergePreferences
+    if (-not $prefs.proxy -and -not $prefs.tun) { return $true }
+    Assert-CampusMonitoringActive
+    if (-not (Test-CampusProxyRestoreReady)) { return $false }
+    if (Test-VergeHealth $Targets $TimeoutMs $ClashConfigPath) { return $true }
+    if (-not (Get-VergeGui $exe)) {
+        # A responsive core may be forwarding even when Windows withholds the GUI image path.
+        $sameSession=@(Get-Process -Name 'clash-verge' -ErrorAction SilentlyContinue | Where-Object SessionId -eq ([Diagnostics.Process]::GetCurrentProcess().SessionId))
+        if (-not $sameSession.Count) { Open-VergeGui $exe }
+        return $false
+    }
+    if ($prefs.proxy -and -not $prefs.pac) {
+        $lan=Read-LanSettings
+        $runtime=Get-VergeRuntime $prefs
+        $old=[CampusRecovery.LanProxy]::HttpPort($lan.Server)
+        if (($lan.Flags -band 2) -and $old -eq $prefs.port -and $old -ne $runtime.Port -and
+            $runtime.Core.'mixed-port' -eq $runtime.Port -and (Test-VergeForwarding $runtime.Port $Targets $TimeoutMs)) {
+            Assert-CampusMonitoringActive
+            $latest=Read-LanSettings
+            if ($latest.Server -ceq $lan.Server -and ($latest.Flags -band 2)) {
+                $latest.Server=[CampusRecovery.LanProxy]::ReplaceLocalPort($latest.Server,$old,$runtime.Port)
+                Set-LanSettings $latest
+                Write-NetworkLog ('已验证本地代理转发，Windows 代理端口由 '+$old+' 更新为 '+$runtime.Port)
+                return (Test-VergeHealth $Targets $TimeoutMs $ClashConfigPath)
+            }
+        }
+    }
+    return $false
 }

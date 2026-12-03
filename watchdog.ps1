@@ -305,6 +305,7 @@ function Get-DisconnectPoint {
 function Send-ClickToWindow {
     # 后台消息点击: 不移动真实鼠标, 锁屏状态下同样有效
     param([IntPtr]$h, [int]$x, [int]$y)
+    Assert-CampusMonitoringActive
     $lp = [IntPtr]((($y -band 0xFFFF) -shl 16) -bor ($x -band 0xFFFF))
     [CampusWatch.Win32]::PostMessage($h, 0x200, [IntPtr]0, $lp) | Out-Null  # WM_MOUSEMOVE
     Start-Sleep -Milliseconds 100
@@ -344,6 +345,7 @@ function Test-SameLoginSample($First,$Second) {
 }
 
 function Update-LoginGuard {
+    Assert-CampusMonitoringActive
     if ($script:CampusPreferences.ProxyEnabled) {
         $pending = Get-PendingCampusProxyPaths | Select-Object -First 1
         if ($pending) { Update-AuthNetworkContext -StatePath $pending -ClashConfigPath $Config.clash_config_path }
@@ -358,7 +360,7 @@ function Send-RecognizedLogin($Sample,[bool]$Physical) {
         Set-CampusStatus 'account' '默认账号已更改，正在重新核对天翼登录表单'
         return $false
     }
-    if ($Sample.Window -notin @(Get-CampusWindows)) { return $false }
+    if ($Sample.Window -notin @(Get-CampusWindows) -or (Test-CampusMonitoringPaused)) { return $false }
     if (-not [CampusRecovery.LoginScreen]::ClickVerified($Sample.Window,$script:LoginGlyph,$script:LoginX,$script:LoginY,$Physical,[string]$expected)) { return $false }
     $script:submittedWindow = $Sample.Window
     return $true
@@ -371,6 +373,7 @@ function Set-AdapterResetStamp([datetime]$At,[bool]$Ready) {
 }
 
 function Invoke-CampusAdapterReset([intptr]$ErrorWindow = [intptr]::Zero) {
+    if (Test-CampusMonitoringPaused) { return 'Paused' }
     $now = (Get-Date).ToUniversalTime()
     if ($script:RecoveryDeadline -and $now -ge $script:RecoveryDeadline.ToUniversalTime()) { return 'Timeout' }
     if ((Get-PhysicalLink) -ne 'Campus') { return 'LinkChanged' }
@@ -437,7 +440,7 @@ function Update-CampusErrorPage([datetime]$Now) {
     if (Test-Internet) { return 'Online' }
     if ((Get-PhysicalLink) -ne 'Campus') { return 'LinkChanged' }
     $page.NextRefresh=(Get-Date).ToUniversalTime().AddSeconds(3)
-    if ($h -in @(Get-CampusWindows) -and [CampusRecovery.LoginScreen]::RefreshVerified($h,$script:LoginGlyph,$script:LoginX,$script:LoginY)) {
+    if ($h -in @(Get-CampusWindows) -and -not (Test-CampusMonitoringPaused) -and [CampusRecovery.LoginScreen]::RefreshVerified($h,$script:LoginGlyph,$script:LoginX,$script:LoginY)) {
         $page.RefreshClicks++
         if ($page.RefreshClicks -le 3 -or $page.RefreshClicks % 5 -eq 0) {
             Set-CampusStatus 'loading' ('已点击“重新探测” '+$page.RefreshClicks+' 次，等待天翼显示登录按钮')
@@ -454,6 +457,7 @@ function Invoke-LoginClick([scriptblock]$BeforeLogin) {
     $announced = $null; $revealed = $false
     $previous = $null
     while (($now=(Get-Date).ToUniversalTime()) -lt $end) {
+        if (Test-CampusMonitoringPaused) { return 'Paused' }
         if ($script:RecoveryDeadline -and (Get-Date) -ge $script:RecoveryDeadline) { return 'Timeout' }
         if ($now -ge $nextProbe) {
             if ((Get-PhysicalLink) -ne 'Campus') { return 'LinkChanged' }
@@ -485,6 +489,7 @@ function Invoke-LoginClick([scriptblock]$BeforeLogin) {
                 $announced=$script:lastLoginRead
             }
             if (-not $revealed -and $script:loginWindow -and $script:loginWindow -ne [IntPtr]::Zero -and $script:lastLoginRead -in @('hidden','covered','no-glyph')) {
+                Assert-CampusMonitoringActive
                 [CampusRecovery.LoginScreen]::Reveal($script:loginWindow); $revealed=$true
             }
         }
@@ -522,6 +527,7 @@ function Wait-AuthSettle {
     if ($script:usedRememberedForm) { $retryAt=$now.AddSeconds(4); $checkPageAt=$now }
     $previous = $null
     while (($now=(Get-Date).ToUniversalTime()) -lt $end) {
+        if (Test-CampusMonitoringPaused) { return $false }
         if ($script:RecoveryDeadline -and (Get-Date) -ge $script:RecoveryDeadline) { return $false }
         if ((Get-PhysicalLink) -ne 'Campus') { $script:settlePage='LinkChanged'; return $false }
         Update-LoginGuard
@@ -554,6 +560,7 @@ function Wait-AuthSettle {
 }
 
 function Restart-Client([switch]$ForceRestart) {
+    Assert-CampusMonitoringActive
     Set-CampusStatus 'client' '正在启动天翼校园客户端'
     $serviceKey = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\ESurfingSvr' -ErrorAction SilentlyContinue
     if ($serviceKey -and ([string]$serviceKey.ImagePath).Trim('"') -ieq (Join-Path $ClientDir 'ESurfingSvr.exe')) {
@@ -566,18 +573,21 @@ function Restart-Client([switch]$ForceRestart) {
     })
     if (-not $ForceRestart -and $running.Count -and (Find-ClientWebWindow) -ne [IntPtr]::Zero) { return }
     foreach ($proc in $running) {
+        Assert-CampusMonitoringActive
         $proc | Stop-Process -Force -ErrorAction Stop
         if (-not $proc.WaitForExit(5000)) { throw '天翼进程尚未退出。' }
     }
+    Assert-CampusMonitoringActive
     Start-Process -FilePath $ClientExe -WorkingDirectory $ClientDir -WindowStyle Normal -ErrorAction Stop
     $wait = $ClientStartWaitSec
     if ($script:RecoveryDeadline) { $wait = [Math]::Min($wait,[Math]::Max(0,[int][Math]::Floor(($script:RecoveryDeadline - (Get-Date)).TotalSeconds))) }
-    if ($wait -gt 0) { Start-Sleep -Seconds $wait }
+    for ($i=0;$i -lt $wait;$i++) { Assert-CampusMonitoringActive; Start-Sleep -Seconds 1 }
 }
 
 function Wait-AdapterUp([int]$TimeoutSec = 45) {
     $end = [datetime]::UtcNow.AddSeconds($TimeoutSec)
     do {
+        if (Test-CampusMonitoringPaused) { return $false }
         $link = Get-PhysicalLink
         if ($link -eq 'Campus') { return $true }
         if ($link -eq 'Away') { return $false }
@@ -587,11 +597,13 @@ function Wait-AdapterUp([int]$TimeoutSec = 45) {
 }
 
 function Repair-NicAdapter {
+    Assert-CampusMonitoringActive
     Log ('禁用并重新启用网卡: ' + $AdapterName)
     try {
         $found = @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object Name -eq $AdapterName)
         if ($found.Count -ne 1 -or $found[0].Status -ne 'Up') { return $false }
         $ad=$found[0]
+        Assert-CampusMonitoringActive
         Write-CampusFile (Join-Path $Root 'adapter-recovery.txt') ([string]$ad.InterfaceGuid)
         $ad | Disable-NetAdapter -Confirm:$false -ErrorAction Stop
         Start-Sleep -Seconds 4
@@ -628,22 +640,26 @@ function Invoke-CampusRecovery([switch]$RepairProxy,[scriptblock]$BeforeLogin) {
     $script:loginTimedOut = $false; $script:accountPending = $false; $script:settlePage=$null
     $script:submittedWindow = [intptr]::Zero
     try {
+        if (Test-CampusMonitoringPaused) { return $false }
         if (-not (Update-CampusPreferences)) { return $false }
         if (-not (Wait-AdapterUp -TimeoutSec 45)) { return $false }
         $directNow = Test-Internet
         if (-not $RepairProxy) {
             if ($directNow) { $script:workingBeforeRecovery=$true; $script:pageRecovery=$null; return $true }
             if (Test-CampusSessionUsable) { $script:workingBeforeRecovery=$true; return $false }
-        } elseif (-not $directNow) { return $false }
+        } else {
+            if (-not $directNow -or -not $script:CampusPreferences.ProxyEnabled) { return $false }
+            return (Repair-OnlineVerge $HttpProbeTargets $ProbeTimeoutMs $Config.clash_config_path)
+        }
         if ($script:CampusPreferences.ProxyEnabled) {
             $pending = Get-PendingCampusProxyPaths | Select-Object -First 1
             if ($pending) {
                 Update-AuthNetworkContext $pending $Config.clash_config_path
-            } else { Enter-AuthNetworkContext $NetworkStatePath $Config.clash_config_path -RepairProxy:$RepairProxy }
+            } else { Enter-AuthNetworkContext $NetworkStatePath $Config.clash_config_path }
         }
         if (Test-Internet) { $script:pageRecovery=$null; return $true }
-        if ($RepairProxy) { return $false }
         for ($stage = 1; $stage -le 2; $stage++) {
+            if (Test-CampusMonitoringPaused) { return $false }
             if ($stage -eq 2 -and $script:settlePage -ne 'RecoveryPage') {
                 if ($script:pageRecovery.AdapterReady) { return $false }
                 $reset=Invoke-CampusAdapterReset
@@ -669,7 +685,7 @@ function Invoke-CampusRecovery([switch]$RepairProxy,[scriptblock]$BeforeLogin) {
             if ($result -ne 'Submitted') { return $false }
             if (Wait-AuthSettle) {
                 $script:pageRecovery=$null
-                if ($script:submittedWindow -ne [intptr]::Zero -and $script:submittedWindow -in @(Get-CampusWindows)) {
+                if (-not (Test-CampusMonitoringPaused) -and $script:submittedWindow -ne [intptr]::Zero -and $script:submittedWindow -in @(Get-CampusWindows)) {
                     [CampusRecovery.LoginScreen]::Minimize($script:submittedWindow)
                 }
                 return $true
@@ -683,7 +699,7 @@ function Invoke-CampusRecovery([switch]$RepairProxy,[scriptblock]$BeforeLogin) {
         Log ('校园网恢复中断：'+$_.Exception.GetType().Name)
         return $false
     } finally {
-        try { [void](Restore-PendingCampusProxy) }
+        try { if (-not (Test-CampusMonitoringPaused)) { [void](Restore-PendingCampusProxy) } }
         finally { Release-AuthenticationLock $lock }
     }
 }
@@ -774,7 +790,7 @@ function Invoke-CommandFile {
     $cmd = ''
     try { $cmd = (Get-Content $f -Raw).Trim() } catch {}
     Remove-Item $f -Force -ErrorAction SilentlyContinue
-    if (-not $cmd) { return }
+    if (-not $cmd -or (Test-CampusMonitoringPaused)) { return }
     Log '收到本机控制命令'
     switch -Regex ($cmd) {
         '^test-reconnect ([0-9a-f]{32}) ([0-9]{10})$' {
@@ -852,12 +868,12 @@ if ($ResidentWorker) {
     $channel=[CampusRecovery.WorkerChannel]::Connect($ResidentPipe,$ResidentParent)
     if (-not $channel) { exit 2 }
     Initialize-CampusDirectProbe
-    $script:fails=0; $script:nextProxyRepair=[datetime]::MinValue
+    $script:fails=0
     [void](Update-CampusPreferences -Quiet)
-    $script:verifyAfterWake=-not $Routine; $script:campusWasUsable=$Routine.IsPresent
+    $script:campusWasUsable=$Routine.IsPresent
     while ($true) {
         if ([CampusRecovery.StatusTray]::TakeWake()) {
-            $script:verifyAfterWake=$true; $script:fails=0; $script:nextProxyRepair=[datetime]::MinValue
+            $script:fails=0
         }
         $signature=[CampusRecovery.InterfaceHttpProbe]::Snapshot($AdapterName).Signature
         $delay=Invoke-MonitorPass
@@ -878,8 +894,9 @@ if ($ResidentWorker) {
                 if ($exe) {
                     $prefs=Read-VergePreferences
                     $gui=Get-VergeGui $exe | Select-Object -First 1
-                    $plan.VergeExe=$exe; $plan.GuiPid=[int]$gui.Id; $plan.Port=$prefs.port
+                    $plan.VergeExe=$exe; $plan.GuiPid=[int]$gui.Id; $plan.Port=[int]$script:vergeProbePort
                     $plan.Proxy=$prefs.proxy; $plan.Tun=$prefs.tun; $plan.Pac=$prefs.pac
+                    $plan.TunObserved=[bool]$script:vergeTunObserved
                 }
             }
             if ($signature -cne [CampusRecovery.InterfaceHttpProbe]::Snapshot($AdapterName).Signature) { continue }
@@ -887,7 +904,7 @@ if ($ResidentWorker) {
             $channel.SendPlan($json)
             exit 0
         }
-        if (Wait-MonitorDelay $delay) { $script:verifyAfterWake=$true; $script:fails=0; $script:nextProxyRepair=[datetime]::MinValue }
+        if (Wait-MonitorDelay $delay) { $script:fails=0 }
     }
 }
 
@@ -950,10 +967,8 @@ if (-not $ownsMutex) {
 }
 
 # ---------- 主循环 ----------
-Log '===== 校园网看门狗启动 v1.8.1 ====='
+Log '===== 校园网看门狗启动 v1.9.0 ====='
 $script:fails = 0
-$script:nextProxyRepair = [datetime]::MinValue
-$script:verifyAfterWake = $true
 try {
     if ($RestoreNetwork) {
         if ((Restore-AuthNetworkContext $NetworkStatePath) -and (Restore-AuthNetworkContext $AutoNetworkStatePath)) { exit 0 }
@@ -966,13 +981,13 @@ try {
         exit 1
     }
     $trayReady = [CampusRecovery.StatusTray]::Start((Join-Path $Root 'status.txt'))
-    Write-CampusFile (Join-Path $Root 'ready.txt') ('1.8.1|'+$PID+'|'+$trayReady+'|'+[datetime]::UtcNow.Ticks)
+    Write-CampusFile (Join-Path $Root 'ready.txt') ('1.9.0|'+$PID+'|'+$trayReady+'|'+[datetime]::UtcNow.Ticks)
     Set-CampusStatus 'check' '正在检查校园网连接'
     $wake = $false
     while ($true) {
         $signalled = [CampusRecovery.StatusTray]::TakeWake()
         if ($wake -or $signalled) {
-            $script:verifyAfterWake = $true; $script:fails = 0; $script:nextProxyRepair = [datetime]::MinValue
+            $script:fails = 0
             Set-CampusStatus 'wake' '电脑刚刚唤醒，正在检查网卡和校园网连接'
         }
         $before = [datetime]::UtcNow

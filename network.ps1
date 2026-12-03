@@ -117,7 +117,7 @@ public static extern bool InternetSetOption(System.IntPtr hInternet, int option,
     [void][CampusNetwork.WinInet]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)
 }
 
-function Get-LocalClashController([string]$ConfigPath = '') {
+function Get-LocalClashController([string]$ConfigPath = '',[ref]$ObservedConfig) {
     $candidates = @($ConfigPath)
     if (-not $ConfigPath) {
         $candidates = @(
@@ -160,7 +160,10 @@ function Get-LocalClashController([string]$ConfigPath = '') {
             foreach ($endpoint in $endpoints) {
                 try {
                     $status = Invoke-ClashApi -Controller $endpoint
-                    if ($status.mode) { return $endpoint }
+                    if ($status.mode) {
+                        if ($null -ne $ObservedConfig) { $ObservedConfig.Value=$status }
+                        return $endpoint
+                    }
                 } catch { }
             }
         } catch { }
@@ -343,6 +346,7 @@ function Start-LegacyCfw($State) {
 }
 
 function Enter-AuthNetworkContext([string]$StatePath, [string]$ClashConfigPath = '', [switch]$RepairProxy) {
+    Assert-CampusMonitoringActive
     if (Test-Path -LiteralPath $StatePath) { throw 'Previous network settings still need restoration.' }
     $exe = Get-SelectedVergeExecutable $ClashConfigPath
     if ($exe) {
@@ -350,21 +354,23 @@ function Enter-AuthNetworkContext([string]$StatePath, [string]$ClashConfigPath =
         if ((Get-VergeGui $exe) -or $prefs.proxy -or $prefs.tun) {
             $saved = New-VergeRecoveryState $exe $RepairProxy.IsPresent
             Save-AuthNetworkState $StatePath $saved
-            Suspend-VergeContext $saved $StatePath
+            if (-not $RepairProxy) { Suspend-VergeContext $saved $StatePath }
             return
         }
     }
+    if ($RepairProxy) { return }
     $state = [pscustomobject]@{ version = 1; proxy_enable = $null; pac = $null; clash = $null; legacy_cfw = $null }
     Save-AuthNetworkState $StatePath $state
     Update-AuthNetworkContext -StatePath $StatePath -ClashConfigPath $ClashConfigPath
 }
 
 function Update-AuthNetworkContext([string]$StatePath, [string]$ClashConfigPath = '') {
+    Assert-CampusMonitoringActive
     $state = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($state.version -eq 2) {
         $lan = Read-LanSettings
         if (($lan.Flags -band 14) -or (Test-ClashTunActive) -or
-            (Get-VergeGui $state.exe) -or (Test-VergePort $state.port)) {
+            (Get-VergeGui $state.exe)) {
             Save-VergeLanChanges $StatePath $state $lan
             Suspend-VergeContext $state $StatePath
         }
@@ -467,17 +473,24 @@ function Restore-AuthNetworkContext([string]$StatePath) {
     $authLock = Get-AuthenticationLock
     if (-not $authLock) { return $false }
     try {
-        if (-not (Test-CampusProxyRestoreReady)) { return $false }
+        if (Test-CampusMonitoringPaused) { return $false }
         $state = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        if ($state.version -eq 2 -and $state.retry_after -gt $now -and $state.retry_after -le $now+120) { return $false }
+        if (-not (Test-CampusProxyRestoreReady)) { return $false }
         if ($state.version -eq 2) {
+            $script:vergeRestoreStage='代理设置'
             try {
                 Restore-VergeContext $StatePath $state
                 Remove-Item -LiteralPath $StatePath -Force -ErrorAction Stop
                 return $true
             } catch {
+                if (Test-CampusMonitoringPaused) { return $false }
                 $state.restore_failures++
+                $delay=[int][Math]::Min(120,5*[Math]::Pow(2,[Math]::Min(5,$state.restore_failures-1)))
+                $state | Add-Member -Force -NotePropertyName retry_after -NotePropertyValue ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+$delay)
                 Save-AuthNetworkState $StatePath $state
-                Set-CampusStatus 'error' '代理恢复等待重试，已保存原设置'
+                Set-CampusStatus 'proxy-wait' ('校园网已联网，等待'+$script:vergeRestoreStage+'就绪')
                 return $false
             }
         }
