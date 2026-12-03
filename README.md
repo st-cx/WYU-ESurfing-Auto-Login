@@ -6,9 +6,9 @@
 
 | 使用场景 | 文件 |
 |---|---|
-| 首次安装，或修复已删除的计划任务 | [完整安装包 ZIP](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/download/v1.9.0/WYU-ESurfing-Auto-Login-v1.9.0.zip) |
-| 已有安装，需要单文件离线升级 | [更新 EXE](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/download/v1.9.0/CampusNet-Update-1.9.0.exe) |
-| 使用命令行升级或预检 | [更新 CMD](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/download/v1.9.0/CampusNet-Update-1.9.0.cmd) |
+| 首次安装，或修复已删除的计划任务 | [完整安装包 ZIP](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/download/v1.9.1/WYU-ESurfing-Auto-Login-v1.9.1.zip) |
+| 已有安装，需要单文件离线升级 | [更新 EXE](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/download/v1.9.1/CampusNet-Update-1.9.1.exe) |
+| 使用命令行升级或预检 | [更新 CMD](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/download/v1.9.1/CampusNet-Update-1.9.1.cmd) |
 
 1. 使用 Windows 10 或 11，在校园网环境接好网线，安装学校使用的广东电信**天翼校园客户端**。
 2. 完整解压 ZIP，双击 **一键安装.bat**，按 Windows 提示授予安装权限。如果有多个在用的物理网卡，选择接入校园网的那个。
@@ -41,6 +41,8 @@
 
 开启 TUN 时，工具会通过校园网网卡查询 DNS，再用这张网卡检查外网响应。已联网时偶尔有一次探测超时，托盘会保持在线并在后台复查。连续失败时还会核对当前连接，避免暂停正在使用的网络。
 
+认证结束后，Windows 系统代理可能先于 TUN 网卡恢复。如果实际转发通过，托盘会显示 **校园网与代理转发已验证**。工具会在后台核对原来的内核模式和 TUN 设置。需要排查时，日志会写明正在核对的是本地控制器、内核开关还是 Windows 网卡。
+
 需要配合 Clash / Clash Verge 的用户，在 **账号与设置 → 代理联动** 勾选 **启用代理联动**，再点 **保存代理设置**。只登录校园网的用户可以一直保持关闭。
 
 校园网已通时，工具会通过 Windows 当前使用的本地代理端口验证外网响应。Verge 临时换端口后，若旧端口无法转发，会核对运行中内核的新端口，验证成功后才更新原先的本地端口。代理暂未返回验证响应时，托盘会显示校园网已连接，并在后台复查。正在运行的 Verge 会继续运行。
@@ -57,7 +59,7 @@
 ## 升级与排障
 
 - 从旧版升级时保留网卡、校准和已有的本机账号。启动时直接使用默认账号，省去十秒账号倒计时。新版安装和更新不向其他校园网脚本添加代码。
-- 更新 CMD 优先校验同目录 EXE 或本机缓存。仅下载 CMD 且本机还没有更新器时，它会从本版本的 GitHub Release 取得 EXE 并核对 SHA-256。可运行 `.\CampusNet-Update-1.9.0.cmd --check` 做预检。[发布说明及校验文件](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/tag/v1.9.0)
+- 更新 CMD 优先校验同目录 EXE 或本机缓存。仅下载 CMD 且本机还没有更新器时，它会从本版本的 GitHub Release 取得 EXE 并核对 SHA-256。可运行 `.\CampusNet-Update-1.9.1.cmd --check` 做预检。[发布说明及校验文件](https://github.com/st-cx/WYU-ESurfing-Auto-Login/releases/tag/v1.9.1)
 - 天翼改版后若无法识别登录按钮，可从完整包运行 **校准按钮坐标.bat**。它会引导一次实际断开和手动登录。
 - 配置和日志在 `%LOCALAPPDATA%\CampusNetWatchdog\`。本机账号和代理开关由设置窗口管理。网络参数示例见 [config.example.json](config.example.json)。
 - 高级诊断保留 `watchdog.ps1 -Check`、`-RecoverOnce`、`-RestoreNetwork` 及原有 `command.txt` 命令。`-Check` 只读检查，`-RecoverOnce` 执行一次恢复，`-RestoreNetwork` 可还原已有的代理保护记录。需要截图时可主动使用 `shot`。

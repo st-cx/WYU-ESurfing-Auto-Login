@@ -122,6 +122,12 @@ try {
         Assert-True ((Test-ClashTunActive -Interfaces @($adapter)) -eq $case.expected) ('Incorrect adapter classification: ' + $case.description)
     }
     Write-Output 'PASS: Meta and legacy TUN are recognized without treating Tailscale as Clash.'
+    $custom=[pscustomobject]@{Name='Fixture';Description='Wintun';OperationalStatus='Up';NetworkInterfaceType=53}
+    Assert-True (Test-ClashTunActive @($custom) -DeviceName 'Fixture') 'A virtual interface named by the active core was ignored.'
+    $custom.NetworkInterfaceType=6
+    Assert-True (-not (Test-ClashTunActive @($custom) -DeviceName 'Fixture')) 'A physical Ethernet adapter was mistaken for TUN.'
+    $custom.Description='Meta Tunnel #2'
+    Assert-True (Test-ClashTunActive @($custom)) 'Windows numbered tunnel description was missed.'
 } finally {
     if ($service) { $service.Dispose() }
     if ($sidecar) { $sidecar.Dispose() }

@@ -240,8 +240,7 @@ namespace CampusRecovery {
             var state = new InterfaceSnapshot();
             foreach (var card in NetworkInterface.GetAllNetworkInterfaces()) {
                 bool up = card.OperationalStatus == OperationalStatus.Up;
-                if (up && (String.Equals(card.Description,"Clash Tunnel",StringComparison.OrdinalIgnoreCase) ||
-                    String.Equals(card.Description,"Meta Tunnel",StringComparison.OrdinalIgnoreCase) ||
+                if (up && (System.Text.RegularExpressions.Regex.IsMatch(card.Description,@"^(Clash|Meta) Tunnel(?: #\d+)?$",System.Text.RegularExpressions.RegexOptions.IgnoreCase) ||
                     card.Description.StartsWith("Mihomo",StringComparison.OrdinalIgnoreCase))) state.Tun=true;
                 if (!card.Supports(NetworkInterfaceComponent.IPv4)) continue;
                 var props = card.GetIPProperties();
