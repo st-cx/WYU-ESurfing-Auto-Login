@@ -75,6 +75,19 @@ try {
     [IO.File]::Delete($script:CampusPausePath)
     Check (Restore-AuthNetworkContext $NetworkStatePath) 'The newly registered TUN adapter was ignored during cooldown.'
     Check ($script:starts -eq 0 -and $script:stops -eq 0 -and $script:patches -eq 0 -and $script:lanWrites -eq 1) 'A passive recheck modified a running Verge or rewrote already active LAN settings.'
+    $script:adapterUp=$false; $script:forwards=$false; $script:lan.Flags=1
+    Journal 0
+    $state=[IO.File]::ReadAllText($NetworkStatePath)|ConvertFrom-Json
+    $state.rebuild_proxy=$true; $state.pac_mode=$true; Save-AuthNetworkState $NetworkStatePath $state
+    function Invoke-ClashApi($Controller,$Method='GET',$Payload) {
+        if ($Method -eq 'PATCH' -and $Payload.tun.enable) { $script:patches++; $script:adapterUp=$true }
+        [pscustomobject]@{mode='rule';tun=@{enable=$script:adapterUp};'mixed-port'=7897}
+    }
+    Check (!(Restore-AuthNetworkContext $NetworkStatePath) -and $script:patches -eq 1 -and $script:adapterUp) 'A pending PAC prevented independent restoration of the TUN setting.'
+    $script:lan.Flags=5
+    Check (!(Restore-AuthNetworkContext $NetworkStatePath) -and [IO.File]::Exists($NetworkStatePath)) 'An empty PAC address was reported as restored.'
+    $script:lan.Pac='http://127.0.0.1/fixture.pac'
+    Check ((Restore-AuthNetworkContext $NetworkStatePath) -and $script:patches -eq 1) 'A late PAC did not finish the same journal without reapplying TUN.'
     'PASS: readiness during backoff, unavailable controller with and without forwarding, independent Windows proxy, delayed TUN, strict campus proof and manual pause.'
 } finally {
     [IO.File]::Delete($NetworkStatePath); [IO.File]::Delete($script:CampusPausePath); [IO.Directory]::Delete($Root)

@@ -487,6 +487,7 @@ function Restore-AuthNetworkContext([string]$StatePath) {
             try {
                 Restore-VergeContext $StatePath $state -VerifyOnly:$verifyOnly
                 Assert-CampusMonitoringActive
+                $script:vergeRestoreStage='正在结束已核对的恢复记录'
                 Remove-Item -LiteralPath $StatePath -Force -ErrorAction Stop
                 if ($state.restore_failures) { Write-NetworkLog 'Verge 的原代理设置已核对，恢复检查结束' }
                 return $true

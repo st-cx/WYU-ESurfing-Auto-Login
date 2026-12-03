@@ -266,8 +266,12 @@ function Restore-VergeLan($State,[int]$ActivePort,[switch]$VerifyOnly) {
     if ($State.rebuild_proxy) {
         $flag = if ($State.pac_mode) { 4 } else { 2 }
         $saved=$lan
-        if (-not ($lan.Flags -band $flag)) {
-            if ($State.pac_mode -or $VerifyOnly) { throw $script:vergeRestoreStage }
+        if ($State.pac_mode -and (-not ($lan.Flags -band $flag) -or [string]::IsNullOrWhiteSpace($lan.Pac))) {
+            $script:vergeRestoreStage='Windows 的 PAC 地址尚未恢复'
+            throw $script:vergeRestoreStage
+        }
+        if (-not $State.pac_mode -and (-not ($lan.Flags -band $flag) -or [string]::IsNullOrWhiteSpace($lan.Server))) {
+            if ($VerifyOnly) { throw $script:vergeRestoreStage }
             $saved=[pscustomobject]@{Flags=($lan.Flags -bor 3);Server=('127.0.0.1:'+$ActivePort);Bypass=$lan.Bypass;Pac=$lan.Pac}
         }
     }
