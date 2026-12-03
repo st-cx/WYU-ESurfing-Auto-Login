@@ -242,9 +242,12 @@ function Save-AuthNetworkState([string]$StatePath, $State) {
 }
 
 function Test-ClashTunActive {
-    param([object[]]$Interfaces = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()))
+    param([object[]]$Interfaces = @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()),[string]$DeviceName)
+    # Windows can number duplicate descriptions. A controller-provided alias can also identify a virtual (53) or tunnel (131) interface.
     return [bool]@($Interfaces | Where-Object {
-        $_.Description -match '^(Clash|Meta) Tunnel$|^Mihomo' -and $_.OperationalStatus -eq 'Up'
+        $_.OperationalStatus -eq 'Up' -and
+            ($_.Description -match '^(Clash|Meta) Tunnel(?: #\d+)?$|^Mihomo' -or
+             ($DeviceName -and $_.Name -ieq $DeviceName -and [int]$_.NetworkInterfaceType -in 53,131))
     }).Count
 }
 
@@ -476,21 +479,41 @@ function Restore-AuthNetworkContext([string]$StatePath) {
         if (Test-CampusMonitoringPaused) { return $false }
         $state = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
         $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-        if ($state.version -eq 2 -and $state.retry_after -gt $now -and $state.retry_after -le $now+120) { return $false }
         if (-not (Test-CampusProxyRestoreReady)) { return $false }
         if ($state.version -eq 2) {
-            $script:vergeRestoreStage='代理设置'
+            $wait=[long]$state.retry_after-$now
+            $verifyOnly=$wait -gt 0 -and $wait -le 120
+            $script:vergeRestoreStage='正在核对原代理设置'
             try {
-                Restore-VergeContext $StatePath $state
+                Restore-VergeContext $StatePath $state -VerifyOnly:$verifyOnly
+                Assert-CampusMonitoringActive
                 Remove-Item -LiteralPath $StatePath -Force -ErrorAction Stop
+                if ($state.restore_failures) { Write-NetworkLog 'Verge 的原代理设置已核对，恢复检查结束' }
                 return $true
             } catch {
                 if (Test-CampusMonitoringPaused) { return $false }
-                $state.restore_failures++
-                $delay=[int][Math]::Min(120,5*[Math]::Pow(2,[Math]::Min(5,$state.restore_failures-1)))
-                $state | Add-Member -Force -NotePropertyName retry_after -NotePropertyValue ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+$delay)
-                Save-AuthNetworkState $StatePath $state
-                Set-CampusStatus 'proxy-wait' ('校园网已联网，等待'+$script:vergeRestoreStage+'就绪')
+                if (-not $verifyOnly) {
+                    $state.restore_failures++
+                    $wait=[int][Math]::Min(120,5*[Math]::Pow(2,[Math]::Min(5,$state.restore_failures-1)))
+                    $state | Add-Member -Force -NotePropertyName retry_after -NotePropertyValue ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+$wait)
+                    if ($state.last_stage -cne $script:vergeRestoreStage) { Write-NetworkLog ('Verge 恢复检查：'+$script:vergeRestoreStage) }
+                    $state | Add-Member -Force -NotePropertyName last_stage -NotePropertyValue $script:vergeRestoreStage
+                    Save-AuthNetworkState $StatePath $state
+                }
+                $script:vergeRetrySeconds=[int]$wait
+                $targets=if ($HttpProbeTargets) { $HttpProbeTargets } else { Get-CampusDefaultHttpTargets }
+                $timeout=if ($ProbeTimeoutMs -gt 0) { $ProbeTimeoutMs } else { 2000 }
+                $script:pendingVergeUsable=$false
+                if ($script:CampusPreferences.ProxyEnabled) {
+                    try { $script:pendingVergeUsable=Test-VergeHealth @($targets) $timeout $Config.clash_config_path -RequireForwarding } catch {}
+                }
+                if ($script:pendingVergeUsable) {
+                    $detail='校园网与代理转发已验证'
+                    if ($script:vergeRestoreStage -like '*TUN*') { $detail+='。'+$script:vergeRestoreStage }
+                    Set-CampusStatus 'online' $detail
+                } else {
+                    Set-CampusStatus 'proxy-wait' ('校园网已连接，'+$script:vergeRestoreStage)
+                }
                 return $false
             }
         }

@@ -255,74 +255,99 @@ function Open-VergeGui([string]$Exe) {
     finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) }
 }
 
-function Restore-VergeContext([string]$StatePath,$State) {
-    Assert-CampusMonitoringActive
-    if (-not $State.restore_failures) { Set-CampusStatus 'restore' '校园网直连已验证，正在恢复 Clash Verge' }
-    Save-VergeLanChanges $StatePath $State (Read-LanSettings)
-    $saved = Convert-LanSnapshot $State.lan -Open
-    $activePort=[int]$State.port
-    $script:vergeRestoreStage='后台服务'
-    if ($State.service_running) {
-        $service = Get-Service -Name 'clash_verge_service' -ErrorAction Stop
-        if ($service.Status -ne 'Running') { Start-Service -InputObject $service -ErrorAction Stop }
-    }
-    if ($State.restart_gui) {
-        $script:vergeRestoreStage='程序启动'
-        if (-not (Get-VergeGui $State.exe)) {
-            if (-not (Test-CampusProxyRestoreReady)) { throw '校园网直连已中断，等待联网后再启动 Verge。' }
-            Open-VergeGui $State.exe
-        }
-        $script:vergeRestoreStage='本地代理端口'
-        $runtime=Get-VergeRuntime $State
-        $activePort=$runtime.Port
-        if (-not (Get-VergeGui $State.exe) -or -not (Test-VergePort $activePort)) { throw '等待代理启动' }
-        $script:vergeRestoreStage='控制器和 TUN'
-        $controller = $runtime.Controller
-        $patch = @{}
-        if ($controller) {
-            $current = $runtime.Core
-            if ($State.mode -and $current.mode -ne $State.mode) { $patch.mode = $State.mode }
-            if ([bool]$current.tun.enable -ne $State.tun) { $patch.tun = @{enable=[bool]$State.tun} }
-            if ($patch.Count) { Assert-CampusMonitoringActive; Invoke-ClashApi $controller 'PATCH' $patch | Out-Null }
-        } elseif ($State.mode) { throw '等待本地控制器核验原模式。' }
-        if ($controller -and $patch.Count) { $current=Invoke-ClashApi $controller }
-        if (($controller -and ([bool]$current.tun.enable -ne $State.tun -or ($State.mode -and $current.mode -ne $State.mode))) -or
-            (Test-ClashTunActive) -ne $State.tun) { throw '等待 TUN 同步' }
-    }
-    $script:vergeRestoreStage='Windows 代理设置'
+function Restore-VergeLan($State,[int]$ActivePort,[switch]$VerifyOnly) {
+    $script:vergeRestoreStage='Windows 代理设置尚未恢复'
     $lan = Read-LanSettings
+    $saved = Convert-LanSnapshot $State.lan -Open
     if ($saved.Flags -band 2) {
         $saved.Server=[CampusRecovery.LanProxy]::ReplaceLocalPort($saved.Server,$State.port,$activePort)
         $saved.Server=[CampusRecovery.LanProxy]::ReplaceLocalPort($saved.Server,$State.configured_port,$activePort)
     }
     if ($State.rebuild_proxy) {
         $flag = if ($State.pac_mode) { 4 } else { 2 }
+        $saved=$lan
         if (-not ($lan.Flags -band $flag)) {
-            if ($State.pac_mode) { throw '正在等待 Clash 恢复 PAC。' }
-            $lan.Server = '127.0.0.1:' + $activePort
-            $lan.Flags = ($lan.Flags -bor 3)
+            if ($State.pac_mode -or $VerifyOnly) { throw $script:vergeRestoreStage }
+            $saved=[pscustomobject]@{Flags=($lan.Flags -bor 3);Server=('127.0.0.1:'+$ActivePort);Bypass=$lan.Bypass;Pac=$lan.Pac}
         }
-        $saved = $lan
     }
-    Assert-CampusMonitoringActive
-    if (@('Flags','Server','Bypass','Pac' | Where-Object { [string]$lan.$_ -cne [string]$saved.$_ }).Count -or $State.rebuild_proxy) {
+    $verified=$lan
+    if (-not $VerifyOnly -and @('Flags','Server','Bypass','Pac' | Where-Object { [string]$lan.$_ -cne [string]$saved.$_ }).Count) {
+        Assert-CampusMonitoringActive
         Set-LanSettings $saved
+        $verified=Read-LanSettings
     }
-    $verified = Read-LanSettings
     if (($verified.Flags -band 14) -ne ($saved.Flags -band 14) -or
         (($saved.Flags -band 2) -and ($verified.Server -ne $saved.Server -or $verified.Bypass -ne $saved.Bypass)) -or
-        (($saved.Flags -band 4) -and $verified.Pac -ne $saved.Pac)) { throw 'Windows 代理设置尚未恢复。' }
+        (($saved.Flags -band 4) -and $verified.Pac -ne $saved.Pac)) { throw $script:vergeRestoreStage }
 }
 
-function Test-VergeHealth([object[]]$Targets,[int]$TimeoutMs,[string]$ClashConfigPath) {
+function Restore-VergeContext([string]$StatePath,$State,[switch]$VerifyOnly) {
+    Assert-CampusMonitoringActive
+    if (-not $VerifyOnly) {
+        if (-not $State.restore_failures) { Set-CampusStatus 'restore' '校园网直连已验证，正在恢复 Clash Verge' }
+        Save-VergeLanChanges $StatePath $State (Read-LanSettings)
+    }
+    if ($State.service_running) {
+        $script:vergeRestoreStage='Verge 后台服务尚未运行'
+        $service=Get-Service -Name 'clash_verge_service' -ErrorAction Stop
+        if ($service.Status -ne 'Running') {
+            if ($VerifyOnly) { throw $script:vergeRestoreStage }
+            Assert-CampusMonitoringActive
+            Start-Service -InputObject $service -ErrorAction Stop
+        }
+    }
+    if (-not $State.restart_gui) { Restore-VergeLan $State $State.port -VerifyOnly:$VerifyOnly; return }
+    $script:vergeRestoreStage='Verge 正在启动'
+    if (-not (Get-VergeGui $State.exe)) {
+        if ($VerifyOnly -or -not (Test-CampusProxyRestoreReady)) { throw $script:vergeRestoreStage }
+        Open-VergeGui $State.exe
+        if (-not (Get-VergeGui $State.exe)) { throw $script:vergeRestoreStage }
+    }
+    $script:vergeRestoreStage='本地代理端口尚未监听'
+    $runtime=Get-VergeRuntime $State
+    if (-not (Test-VergePort $runtime.Port)) { throw $script:vergeRestoreStage }
+    # The Windows proxy can already forward while the control API or the TUN adapter is starting.
+    $lanPending=$null
+    try { Restore-VergeLan $State $runtime.Port -VerifyOnly:$VerifyOnly }
+    catch { Assert-CampusMonitoringActive; $lanPending=$script:vergeRestoreStage }
+    $controller=$runtime.Controller
+    $current=$runtime.Core
+    $script:vergeRestoreStage='本地控制器尚未回复'
+    if ($State.mode -and -not $controller) { throw $script:vergeRestoreStage }
+    if ($controller) {
+        $patch=@{}
+        if ($State.mode -and $current.mode -ne $State.mode) { $patch.mode=$State.mode }
+        if ([bool]$current.tun.enable -ne $State.tun) { $patch.tun=@{enable=[bool]$State.tun} }
+        if ($patch.Count) {
+            $script:vergeRestoreStage=if ($patch.ContainsKey('tun')) { '内核的 TUN 开关尚未恢复' } else { '内核的代理模式尚未恢复' }
+            if ($VerifyOnly) { throw $script:vergeRestoreStage }
+            Assert-CampusMonitoringActive
+            Invoke-ClashApi $controller 'PATCH' $patch | Out-Null
+            $current=Invoke-ClashApi $controller
+            if (-not $current -or [bool]$current.tun.enable -ne $State.tun -or ($State.mode -and $current.mode -ne $State.mode)) {
+                throw $script:vergeRestoreStage
+            }
+        }
+    }
+    $script:vergeRestoreStage=if ($State.tun) { 'Windows 的 TUN 网卡尚未上线' } else { 'Windows 的 TUN 网卡仍在运行' }
+    if ((Test-ClashTunActive -DeviceName $current.tun.device) -ne $State.tun) { throw $script:vergeRestoreStage }
+    if ($lanPending) { $script:vergeRestoreStage=$lanPending; throw $lanPending }
+}
+
+function Test-VergeHealth([object[]]$Targets,[int]$TimeoutMs,[string]$ClashConfigPath,[switch]$RequireForwarding) {
     $exe = Get-SelectedVergeExecutable $ClashConfigPath
-    if (-not $exe) { return $true }
+    if (-not $exe) { return -not $RequireForwarding }
     $prefs = Read-VergePreferences
-    if (-not $prefs.proxy -and -not $prefs.tun) { return $true }
+    if (-not $prefs.proxy -and -not $prefs.tun) { return -not $RequireForwarding }
     $script:vergeProbeReason='等待代理转发验证'
     if (-not $prefs.proxy) {
         $script:vergeTunObserved=Test-ClashTunActive
-        return (($script:vergeTunObserved -or (Get-VergeRuntime $prefs).Core.tun.enable) -and (Test-InternetHttp -Targets $Targets -TimeoutMs $TimeoutMs))
+        if (-not $script:vergeTunObserved) {
+            $core=(Get-VergeRuntime $prefs).Core
+            if (-not $core.tun.enable -or ($RequireForwarding -and -not (Test-ClashTunActive -DeviceName $core.tun.device))) { return $false }
+        }
+        return (Test-InternetHttp -Targets $Targets -TimeoutMs $TimeoutMs)
     }
     $lan = Read-LanSettings
     $flag = if ($prefs.pac) { 4 } else { 2 }

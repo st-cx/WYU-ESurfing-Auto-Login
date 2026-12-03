@@ -13,6 +13,7 @@ function Get-VergeExecutable { return 'fixture\clash-verge.exe' }
 function Read-VergePreferences { return [pscustomobject]@{runtime='fixture.yaml';port=7897;proxy=$true;tun=$true;pac=$false} }
 function Get-VergeGui { return $script:gui }
 function Test-VergePort { return $script:listener }
+function Test-InternetHttp { return $false }
 function Test-ClashTunActive { return $script:tun }
 function Read-LanSettings { return $script:lan }
 function Disable-LanProxy { $script:lan.Flags=1 }

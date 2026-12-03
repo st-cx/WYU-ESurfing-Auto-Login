@@ -81,6 +81,12 @@ if ([IO.File]::Exists($command)) {
     if ($value -eq 'hold') {Start-Sleep -Seconds 90}
 }
 $plan=@{Phase='waiting';Adapter='missing-fixture-adapter';Signature='missing';Interval=1;Timeout=100;Targets=@();ProxyEnabled=$false}
+$journal=Join-Path $PSScriptRoot 'proxy-recovery.json'
+if ($value -eq 'review-pending') {
+    [IO.File]::WriteAllText($journal,'{}')
+    $plan.Phase='proxy-wait'; $plan.Interval=100; $plan.ProxyReviewSeconds=3
+    $plan.TunAtHandoff=[CampusRecovery.InterfaceHttpProbe]::Snapshot($plan.Adapter).Tun
+} elseif ([IO.File]::Exists($journal)) { [IO.File]::Delete($journal) }
 $channel.SendPlan(($plan|ConvertTo-Json -Compress))
 '@)
     $earlyExit=Join-Path $dir 'exit-before-connect.txt'
@@ -108,8 +114,13 @@ $channel.SendPlan(($plan|ConvertTo-Json -Compress))
     [IO.File]::Delete($marker)
     Wait-For { (Starts) -eq 3 }
     Start-Sleep -Seconds 1
-    [IO.File]::WriteAllText((Join-Path $dir 'command.txt'),'hold')
+    [IO.File]::WriteAllText((Join-Path $dir 'command.txt'),'review-pending')
     Wait-For { (Starts) -eq 4 }
+    Start-Sleep -Milliseconds 350
+    Assert ((Starts) -eq 4) 'Pending proxy restoration started an immediate worker loop.'
+    Wait-For { (Starts) -eq 5 }
+    [IO.File]::WriteAllText((Join-Path $dir 'command.txt'),'hold')
+    Wait-For { (Starts) -eq 6 }
     $child=Get-Process -Id ([int][IO.File]::ReadAllLines((Join-Path $dir 'starts.txt'))[-1])
     $fixture.Kill(); $fixture.WaitForExit()
     Assert ($child.WaitForExit(8000)) 'Stopping the host left its old worker running.'

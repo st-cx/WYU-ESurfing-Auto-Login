@@ -43,6 +43,8 @@ function Get-PendingCampusProxyPaths {
 }
 
 function Restore-PendingCampusProxy {
+    $script:pendingVergeUsable=$false
+    $script:vergeRetrySeconds=0
     foreach ($path in Get-PendingCampusProxyPaths) {
         if (-not (Restore-AuthNetworkContext $path)) { return $false }
     }
@@ -131,13 +133,13 @@ function Invoke-SingleConnection([scriptblock]$BeforeLogin,[ref]$OffCampus) {
         $online = Test-Internet
         if ($online) { Clear-CampusRememberedAttempt }
         if (-not $online -and (Test-CampusSessionUsable)) { return $false }
-        if ($online -and -not (Restore-PendingCampusProxy)) { return $false }
+        if ($online -and -not (Restore-PendingCampusProxy)) { return [bool]$script:pendingVergeUsable }
         if ($online -and (-not $script:CampusPreferences.ProxyEnabled -or (Test-VergeHealth $HttpProbeTargets $ProbeTimeoutMs $Config.clash_config_path))) {
             $script:pageRecovery=$null; return $true
         }
         if ((Get-PhysicalLink) -ne 'Campus') { $script:pageRecovery=$null; return $false }
         if (-not (Invoke-CampusRecovery -RepairProxy:$online)) { return $false }
-        if (@(Get-PendingCampusProxyPaths).Count) { return $false }
+        if (@(Get-PendingCampusProxyPaths).Count) { return [bool]$script:pendingVergeUsable }
         $ok = Test-CompleteConnection
         if ($ok) { Clear-CampusRememberedAttempt; Set-CampusStatus 'online' '校园网已联网，外网验证通过' }
         return $ok
@@ -174,6 +176,7 @@ function Invoke-MonitorPass {
         $direct = Test-Internet
         if ($direct) { Clear-CampusRememberedAttempt }
         if ($direct -and -not (Restore-PendingCampusProxy)) {
+            $script:fails=0; $script:campusWasUsable=$true
             $script:idlePhase='proxy-wait'
             return $CheckIntervalSec
         }
@@ -224,7 +227,12 @@ function Invoke-MonitorPass {
             $script:campusWasUsable = $false
             if (-not $recovered -and -not $script:outageAnnounced) { Send-Toast '检测到校园网断网'; $script:outageAnnounced = $true }
         }
-        if ($recovered -and -not @(Get-PendingCampusProxyPaths).Count -and (Test-CompleteConnection)) {
+        $pending=@(Get-PendingCampusProxyPaths).Count
+        if ($recovered -and $pending -and $script:vergeRetrySeconds -gt 0) {
+            $script:fails=0; $script:campusWasUsable=$true; $script:idlePhase='proxy-wait'
+            return $CheckIntervalSec
+        }
+        if ($recovered -and -not $pending -and (Test-CompleteConnection)) {
             Clear-CampusRememberedAttempt
             $script:fails = 0; $script:campusWasUsable = $true
             $script:pageRecovery=$null; $script:retryClient = $false

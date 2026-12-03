@@ -889,7 +889,11 @@ if ($ResidentWorker) {
                 $prefPath=Join-Path $env:APPDATA 'io.github.clash-verge-rev.clash-verge-rev\verge.yaml'
                 $plan.VergeStamp=[IO.File]::GetLastWriteTimeUtc($prefPath).Ticks
             }
-            if ($plan.ProxyEnabled -and $plan.Phase -eq 'online') {
+            if ($plan.Phase -eq 'proxy-wait') {
+                $plan.ProxyReviewSeconds=[int]$script:vergeRetrySeconds
+                $plan.ForwardingAtHandoff=[bool]$script:pendingVergeUsable
+            }
+            if ($plan.ProxyEnabled -and ($plan.Phase -eq 'online' -or $plan.ProxyReviewSeconds -gt 0)) {
                 $exe=Get-SelectedVergeExecutable $Config.clash_config_path
                 if ($exe) {
                     $prefs=Read-VergePreferences
@@ -899,7 +903,9 @@ if ($ResidentWorker) {
                     $plan.TunObserved=[bool]$script:vergeTunObserved
                 }
             }
-            if ($signature -cne [CampusRecovery.InterfaceHttpProbe]::Snapshot($AdapterName).Signature) { continue }
+            $handoff=[CampusRecovery.InterfaceHttpProbe]::Snapshot($AdapterName)
+            if ($signature -cne $handoff.Signature) { continue }
+            $plan.TunAtHandoff=$handoff.Tun
             $json=ConvertTo-Json -InputObject $plan -Depth 5 -Compress
             $channel.SendPlan($json)
             exit 0
@@ -967,7 +973,7 @@ if (-not $ownsMutex) {
 }
 
 # ---------- 主循环 ----------
-Log '===== 校园网看门狗启动 v1.9.0 ====='
+Log '===== 校园网看门狗启动 v1.9.1 ====='
 $script:fails = 0
 try {
     if ($RestoreNetwork) {
@@ -981,7 +987,7 @@ try {
         exit 1
     }
     $trayReady = [CampusRecovery.StatusTray]::Start((Join-Path $Root 'status.txt'))
-    Write-CampusFile (Join-Path $Root 'ready.txt') ('1.9.0|'+$PID+'|'+$trayReady+'|'+[datetime]::UtcNow.Ticks)
+    Write-CampusFile (Join-Path $Root 'ready.txt') ('1.9.1|'+$PID+'|'+$trayReady+'|'+[datetime]::UtcNow.Ticks)
     Set-CampusStatus 'check' '正在检查校园网连接'
     $wake = $false
     while ($true) {
